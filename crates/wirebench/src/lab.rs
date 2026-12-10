@@ -1,0 +1,788 @@
+//! Declarative multi-node Linux 7.x network test lab (`LabBuilder`, `Lab`, `Node`).
+
+use std::collections::{BTreeMap, HashMap};
+use std::fs::File;
+use std::net::Ipv4Addr;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, anyhow, bail};
+use unkernel_rs::{ExecOptions, ExecResult, NetDeviceFactory, Vm, VmConfig};
+
+use crate::binary::GuestBinary;
+use crate::fabric::{Cable, Direction, EndpointKind, Fabric, SubnetIp};
+use crate::nat::NatTable;
+use crate::packet::format_mac;
+use crate::process::{GuestProcess, SpawnOptions};
+use crate::snapshot::{
+    SNAPSHOT_BASE_MAC, SnapshotAcquireInfo, SnapshotKey, SnapshotOrigin, acquire_base_snapshot,
+    make_base_vm_config,
+};
+
+/// Detailed startup timing breakdown for benchmarking and diagnostics.
+#[derive(Debug, Clone)]
+pub struct LabTimings {
+    pub used_snapshot: bool,
+    pub snapshot_origin: Option<SnapshotOrigin>,
+    pub snapshot_acquire_ms: u64,
+    pub vm_boot_or_restore_ms: u64,
+    pub guest_net_config_ms: u64,
+    pub total_ms: u64,
+    pub node_count: usize,
+    pub cable_count: usize,
+}
+
+#[derive(Debug, Clone)]
+struct NodeSpec {
+    name: String,
+    ips: Vec<SubnetIp>,
+    gateway: Option<Ipv4Addr>,
+    routes: Vec<(String, Ipv4Addr)>,
+    mtu: Option<u32>,
+    ip_forward: bool,
+    mac: Option<[u8; 6]>,
+    extra_hosts: Vec<(Ipv4Addr, String)>,
+}
+
+/// Fluent builder for configuring an individual Linux 7.x node inside [`LabBuilder`].
+pub struct NodeBuilder {
+    spec: NodeSpec,
+}
+
+impl NodeBuilder {
+    fn new(name: impl Into<String>) -> Self {
+        Self {
+            spec: NodeSpec {
+                name: name.into(),
+                ips: Vec::new(),
+                gateway: None,
+                routes: Vec::new(),
+                mtu: None,
+                ip_forward: false,
+                mac: None,
+                extra_hosts: Vec::new(),
+            },
+        }
+    }
+
+    /// Add an IPv4 CIDR address (e.g. `"10.0.0.1/24"`) to this node's `eth0`.
+    /// Multiple calls assign multiple subnet addresses (useful for multi-homed routers).
+    pub fn ip(mut self, cidr: &str) -> Self {
+        let parsed = parse_cidr(cidr).unwrap_or_else(|e| panic!("invalid CIDR {cidr:?}: {e}"));
+        self.spec.ips.push(parsed);
+        self
+    }
+
+    /// Set the default IPv4 gateway (`ip route replace default via <gw>`).
+    pub fn gateway(mut self, gw: &str) -> Self {
+        let ip: Ipv4Addr = gw
+            .parse()
+            .unwrap_or_else(|e| panic!("invalid gateway IP {gw:?}: {e}"));
+        self.spec.gateway = Some(ip);
+        self
+    }
+
+    /// Add a static IPv4 route (e.g. `.route("10.20.0.0/24", "10.10.0.1")`).
+    pub fn route(mut self, dest_cidr: &str, via: &str) -> Self {
+        let via_ip: Ipv4Addr = via
+            .parse()
+            .unwrap_or_else(|e| panic!("invalid route next-hop {via:?}: {e}"));
+        self.spec.routes.push((dest_cidr.to_string(), via_ip));
+        self
+    }
+
+    /// Configure `eth0` link MTU inside the guest Linux kernel (default: 1500).
+    pub fn mtu(mut self, mtu: u32) -> Self {
+        self.spec.mtu = Some(mtu);
+        self
+    }
+
+    /// Enable or disable Linux IPv4 forwarding (`net.ipv4.ip_forward=1` + `send_redirects=0`).
+    pub fn ip_forward(mut self, enabled: bool) -> Self {
+        self.spec.ip_forward = enabled;
+        self
+    }
+
+    /// Override the deterministic MAC address assigned to this node.
+    pub fn mac(mut self, mac: [u8; 6]) -> Self {
+        self.spec.mac = Some(mac);
+        self
+    }
+
+    /// Add an extra `/etc/hosts` mapping on this node.
+    pub fn host_entry(mut self, ip: &str, hostname: impl Into<String>) -> Self {
+        let parsed: Ipv4Addr = ip
+            .parse()
+            .unwrap_or_else(|e| panic!("invalid host IP {ip:?}: {e}"));
+        self.spec.extra_hosts.push((parsed, hostname.into()));
+        self
+    }
+}
+
+/// Declarative builder for constructing a multi-node Linux 7.x virtual network lab.
+pub struct LabBuilder {
+    seed: u64,
+    distro: String,
+    memory_mib: u32,
+    cpus: u32,
+    snapshot_cache: bool,
+    rebuild_snapshot: bool,
+    offline: bool,
+    cache_dir: Option<PathBuf>,
+    pcap_path: Option<PathBuf>,
+    nodes: Vec<NodeSpec>,
+    switches: Vec<String>,
+    cables: Vec<(String, String, String)>,
+}
+
+impl Default for LabBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LabBuilder {
+    pub fn new() -> Self {
+        Self {
+            seed: 0x5749_5245_4245_0001,
+            distro: "alpine".to_string(),
+            memory_mib: 128,
+            cpus: 1,
+            snapshot_cache: true,
+            rebuild_snapshot: false,
+            offline: false,
+            cache_dir: None,
+            pcap_path: None,
+            nodes: Vec::new(),
+            switches: Vec::new(),
+            cables: Vec::new(),
+        }
+    }
+
+    /// Deterministic PRNG seed used by all cables' drop/jitter/duplication simulators.
+    pub fn seed(mut self, seed: u64) -> Self {
+        self.seed = seed;
+        self
+    }
+
+    /// Guest distro rootfs (`"alpine"` by default).
+    pub fn distro(mut self, distro: impl Into<String>) -> Self {
+        self.distro = distro.into();
+        self
+    }
+
+    /// Guest RAM in MiB per node (default: 128).
+    pub fn memory_mib(mut self, mib: u32) -> Self {
+        self.memory_mib = mib;
+        self
+    }
+
+    /// vCPU count per node (default: 1).
+    pub fn cpus(mut self, cpus: u32) -> Self {
+        self.cpus = cpus;
+        self
+    }
+
+    /// Enable or disable live-RAM `.ukram` base snapshot caching (default: `true`).
+    pub fn snapshot_cache(mut self, enabled: bool) -> Self {
+        self.snapshot_cache = enabled;
+        self
+    }
+
+    /// Force rebuilding the cached base `.ukram` snapshot on disk.
+    pub fn rebuild_snapshot(mut self, rebuild: bool) -> Self {
+        self.rebuild_snapshot = rebuild;
+        self
+    }
+
+    /// Stay strictly offline (require pre-fetched `unkernel-rs` artifacts in cache).
+    pub fn offline(mut self, offline: bool) -> Self {
+        self.offline = offline;
+        self
+    }
+
+    /// Override `unkernel-rs` artifact and snapshot cache directory.
+    pub fn cache_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.cache_dir = Some(dir.into());
+        self
+    }
+
+    /// Record every L2 Ethernet frame traversing the lab to a Wireshark-compatible PCAPng file.
+    pub fn pcap(mut self, path: impl Into<PathBuf>) -> Self {
+        self.pcap_path = Some(path.into());
+        self
+    }
+
+    /// Add a real Linux 7.x VM node to the topology.
+    pub fn node(
+        mut self,
+        name: impl Into<String>,
+        configure: impl FnOnce(NodeBuilder) -> NodeBuilder,
+    ) -> Self {
+        let nb = configure(NodeBuilder::new(name));
+        self.nodes.push(nb.spec);
+        self
+    }
+
+    /// Add a real Linux 7.x L3 router node (`net.ipv4.ip_forward=1`, `send_redirects=0`).
+    pub fn router(
+        mut self,
+        name: impl Into<String>,
+        configure: impl FnOnce(NodeBuilder) -> NodeBuilder,
+    ) -> Self {
+        let nb = configure(NodeBuilder::new(name).ip_forward(true));
+        self.nodes.push(nb.spec);
+        self
+    }
+
+    /// Add a zero-VM virtual L2 learning switch inside the fabric (connect 3+ nodes with
+    /// independent per-leg cables).
+    pub fn switch(mut self, name: impl Into<String>) -> Self {
+        self.switches.push(name.into());
+        self
+    }
+
+    /// Connect two endpoints (nodes or switches) with a named virtual L2 cable.
+    pub fn cable(
+        mut self,
+        name: impl Into<String>,
+        endpoint_a: impl Into<String>,
+        endpoint_b: impl Into<String>,
+    ) -> Self {
+        self.cables
+            .push((name.into(), endpoint_a.into(), endpoint_b.into()));
+        self
+    }
+
+    /// Boot (or restore from snapshot) all nodes in parallel, configure guest Linux networking,
+    /// and return a live [`Lab`].
+    pub fn build(self) -> Result<Lab> {
+        let t_total = Instant::now();
+        if self.nodes.is_empty() {
+            bail!("LabBuilder requires at least one node");
+        }
+
+        // Validate unique names
+        let mut endpoint_ids: HashMap<String, usize> = HashMap::new();
+        let fabric = Fabric::new(self.seed);
+        if let Some(pcap_path) = &self.pcap_path {
+            if let Some(parent) = pcap_path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent)?;
+            }
+            let file = File::create(pcap_path)
+                .with_context(|| format!("create pcapng file {}", pcap_path.display()))?;
+            fabric.attach_pcap(file)?;
+        }
+
+        let mut node_ep_info: Vec<(NodeSpec, usize, [u8; 6])> =
+            Vec::with_capacity(self.nodes.len());
+        for (idx, spec) in self.nodes.into_iter().enumerate() {
+            if endpoint_ids.contains_key(&spec.name) {
+                bail!("duplicate endpoint name {:?}", spec.name);
+            }
+            let mac = spec.mac.unwrap_or_else(|| allocate_mac(idx));
+            let ep_id =
+                fabric.add_endpoint(spec.name.clone(), EndpointKind::Vm, mac, spec.ips.clone());
+            endpoint_ids.insert(spec.name.clone(), ep_id);
+            node_ep_info.push((spec, ep_id, mac));
+        }
+
+        for sw_name in self.switches {
+            if endpoint_ids.contains_key(&sw_name) {
+                bail!("duplicate endpoint name {:?}", sw_name);
+            }
+            let ep_id =
+                fabric.add_endpoint(sw_name.clone(), EndpointKind::Switch, [0; 6], Vec::new());
+            endpoint_ids.insert(sw_name, ep_id);
+        }
+
+        let mut cables_map: BTreeMap<String, Cable> = BTreeMap::new();
+        for (cname, ep_a, ep_b) in self.cables {
+            if cables_map.contains_key(&cname) {
+                bail!("duplicate cable name {cname:?}");
+            }
+            let Some(&id_a) = endpoint_ids.get(&ep_a) else {
+                bail!("cable {cname:?} references unknown endpoint {ep_a:?}");
+            };
+            let Some(&id_b) = endpoint_ids.get(&ep_b) else {
+                bail!("cable {cname:?} references unknown endpoint {ep_b:?}");
+            };
+            if id_a == id_b {
+                bail!("cable {cname:?} cannot connect endpoint {ep_a:?} to itself");
+            }
+            let cable = fabric.add_cable(cname.clone(), id_a, id_b);
+            cables_map.insert(cname, cable);
+        }
+
+        // Build shared `/etc/hosts` block for all VM nodes (using each node's first IP)
+        let mut shared_hosts = String::from("127.0.0.1 localhost\n");
+        for (spec, _, _) in &node_ep_info {
+            if let Some(first_ip) = spec.ips.first() {
+                shared_hosts.push_str(&format!("{} {}\n", first_ip.ip, spec.name));
+            }
+        }
+
+        // Acquire base RamSnapshot OR preload artifacts for cold boot
+        let mut snap_info: Option<SnapshotAcquireInfo> = None;
+        let base_snapshot = if self.snapshot_cache {
+            let (snap, info) = acquire_base_snapshot(
+                &self.distro,
+                self.memory_mib,
+                self.cpus,
+                self.cache_dir.as_deref(),
+                self.offline,
+                self.rebuild_snapshot,
+            )?;
+            snap_info = Some(info);
+            Some(snap)
+        } else {
+            let key = SnapshotKey {
+                distro: self.distro.clone(),
+                memory_mib: self.memory_mib,
+                cpus: self.cpus,
+                unkernel_version: unkernel_rs::DEFAULT_UNKERNEL_VERSION.to_string(),
+                cache_dir: self.cache_dir.clone(),
+            };
+            let preload_cfg = make_base_vm_config(&key, self.offline);
+            Vm::preload(&preload_cfg).map_err(|e| anyhow!("preload unkernel artifacts: {e}"))?;
+            None
+        };
+
+        // Boot or restore all VM nodes in parallel
+        let t_boot = Instant::now();
+        let mut boot_handles = Vec::with_capacity(node_ep_info.len());
+        for (spec, ep_id, mac) in node_ep_info {
+            let fab = Arc::clone(&fabric);
+            let snap_opt = base_snapshot.clone();
+            let distro = self.distro.clone();
+            let memory_mib = self.memory_mib;
+            let cpus = self.cpus;
+            let cache_dir = self.cache_dir.clone();
+            let hosts_base = shared_hosts.clone();
+
+            boot_handles.push(std::thread::spawn(
+                move || -> Result<(String, Node, u64)> {
+                    let wire_mac_initial = if snap_opt.is_some() {
+                        SNAPSHOT_BASE_MAC
+                    } else {
+                        mac
+                    };
+                    let fab_factory = Arc::clone(&fab);
+                    let factory = NetDeviceFactory::new(move |raise_irq| {
+                        fab_factory.attach_vm_port(ep_id, wire_mac_initial, raise_irq)
+                    });
+
+                    let vm = if let Some(snap) = snap_opt {
+                        snap.restore_with_config(|cfg| {
+                            cfg.offline = true;
+                            cfg.net_device = Some(factory);
+                            cfg.switch = None;
+                            cfg.net.enabled = false;
+                            cfg.vm_timeout = Some(Duration::from_secs(120));
+                        })
+                        .map_err(|e| anyhow!("[{}] restore RAM snapshot failed: {e}", spec.name))?
+                    } else {
+                        let mut cfg = VmConfig {
+                            memory_mib,
+                            cpus,
+                            distro: Some(distro),
+                            cache_dir,
+                            offline: true,
+                            net_device: Some(factory),
+                            vm_timeout: Some(Duration::from_secs(120)),
+                            ..VmConfig::default()
+                        };
+                        cfg.net.enabled = false;
+                        Vm::boot(cfg)
+                            .map_err(|e| anyhow!("[{}] cold boot failed: {e}", spec.name))?
+                    };
+
+                    let t_net = Instant::now();
+                    configure_guest_network(&vm, &fab, ep_id, &spec, mac, &hosts_base)?;
+                    let net_ms = t_net.elapsed().as_millis() as u64;
+
+                    let ips: Vec<Ipv4Addr> = spec.ips.iter().map(|s| s.ip).collect();
+                    let node = Node {
+                        name: spec.name.clone(),
+                        vm,
+                        ips,
+                        mac,
+                        mounted_dirs: Mutex::new(HashMap::new()),
+                        next_mount_idx: Mutex::new(0),
+                    };
+                    Ok((spec.name, node, net_ms))
+                },
+            ));
+        }
+
+        let mut nodes_map: BTreeMap<String, Node> = BTreeMap::new();
+        let mut max_net_ms = 0u64;
+        for h in boot_handles {
+            let (name, node, net_ms) = h
+                .join()
+                .map_err(|_| anyhow!("node boot thread panicked"))??;
+            max_net_ms = max_net_ms.max(net_ms);
+            nodes_map.insert(name, node);
+        }
+
+        let boot_plus_net_ms = t_boot.elapsed().as_millis() as u64;
+        let timings = LabTimings {
+            used_snapshot: self.snapshot_cache,
+            snapshot_origin: snap_info.as_ref().map(|i| i.origin),
+            snapshot_acquire_ms: snap_info.as_ref().map(|i| i.elapsed_ms).unwrap_or(0),
+            vm_boot_or_restore_ms: boot_plus_net_ms.saturating_sub(max_net_ms),
+            guest_net_config_ms: max_net_ms,
+            total_ms: t_total.elapsed().as_millis() as u64,
+            node_count: nodes_map.len(),
+            cable_count: cables_map.len(),
+        };
+
+        Ok(Lab {
+            fabric,
+            nodes: nodes_map,
+            cables: cables_map,
+            timings,
+        })
+    }
+}
+
+fn configure_guest_network(
+    vm: &Vm,
+    fabric: &Fabric,
+    ep_id: usize,
+    spec: &NodeSpec,
+    mac: [u8; 6],
+    hosts_base: &str,
+) -> Result<()> {
+    let mut hosts = hosts_base.to_string();
+    for (ip, name) in &spec.extra_hosts {
+        hosts.push_str(&format!("{ip} {name}\n"));
+    }
+
+    let mac_str = format_mac(mac);
+    let mut script = String::new();
+    script.push_str(&format!("hostname '{}' 2>/dev/null || true\n", spec.name));
+    script.push_str("ip link set lo up 2>/dev/null || true\n");
+    script.push_str("ip link set dev eth0 down 2>/dev/null || true\n");
+    script.push_str(&format!(
+        "if ip link set dev eth0 address {mac_str} 2>/dev/null; then echo WIREBENCH_MAC_OK; else echo WIREBENCH_MAC_FALLBACK; fi\n"
+    ));
+    if let Some(mtu) = spec.mtu {
+        script.push_str(&format!("ip link set dev eth0 mtu {mtu}\n"));
+    }
+    script.push_str("ip addr flush dev eth0 2>/dev/null || true\n");
+    for s in &spec.ips {
+        script.push_str(&format!("ip addr add {}/{} dev eth0\n", s.ip, s.prefix_len));
+    }
+    script.push_str("ip link set dev eth0 up\n");
+    if let Some(gw) = spec.gateway {
+        script.push_str(&format!("ip route replace default via {gw} dev eth0\n"));
+    }
+    for (dest, via) in &spec.routes {
+        script.push_str(&format!("ip route replace {dest} via {via} dev eth0\n"));
+    }
+    if spec.ip_forward {
+        script.push_str("sysctl -q -w net.ipv4.ip_forward=1\n");
+        script.push_str("sysctl -q -w net.ipv4.conf.all.send_redirects=0 2>/dev/null || true\n");
+        script.push_str("sysctl -q -w net.ipv4.conf.eth0.send_redirects=0 2>/dev/null || true\n");
+    }
+    script.push_str("mkdir -p /wirebench/bin /wirebench/mounts /tmp/wirebench\n");
+    script.push_str("cat > /etc/hosts\n");
+
+    let mut opts = ExecOptions::shell(script);
+    opts.user = Some("root".to_string());
+    opts.stdin = Some(hosts.into_bytes());
+    opts.timeout_ms = Some(15_000);
+    let res = vm
+        .exec(&opts)
+        .map_err(|e| anyhow!("[{}] guest network setup failed: {e}", spec.name))?;
+    if res.exit_code != Some(0) {
+        bail!(
+            "[{}] guest network setup exited {:?}: stdout={} stderr={}",
+            spec.name,
+            res.exit_code,
+            res.stdout_lossy(),
+            res.stderr_lossy()
+        );
+    }
+
+    if res.stdout_lossy().contains("WIREBENCH_MAC_OK") {
+        // Guest kernel accepted the logical MAC directly — zero MAC rewriting needed!
+        fabric.set_endpoint_wire_mac(ep_id, mac);
+    }
+    Ok(())
+}
+
+/// Live multi-node Linux 7.x network test laboratory.
+///
+/// Automatically shuts down all guest VMs and flushes any PCAPng capture when dropped.
+pub struct Lab {
+    fabric: Arc<Fabric>,
+    nodes: BTreeMap<String, Node>,
+    cables: BTreeMap<String, Cable>,
+    timings: LabTimings,
+}
+
+impl Lab {
+    pub fn builder() -> LabBuilder {
+        LabBuilder::new()
+    }
+
+    /// Retrieve a node by name (panics with available names if not found — ergonomic for tests).
+    pub fn node(&self, name: &str) -> &Node {
+        self.nodes.get(name).unwrap_or_else(|| {
+            let names: Vec<&str> = self.nodes.keys().map(String::as_str).collect();
+            panic!("unknown node {name:?} (available: {names:?})")
+        })
+    }
+
+    pub fn try_node(&self, name: &str) -> Option<&Node> {
+        self.nodes.get(name)
+    }
+
+    /// Retrieve a live [`Cable`] handle by name (panics with available names if not found).
+    pub fn cable(&self, name: &str) -> Cable {
+        self.cables.get(name).cloned().unwrap_or_else(|| {
+            let names: Vec<&str> = self.cables.keys().map(String::as_str).collect();
+            panic!("unknown cable {name:?} (available: {names:?})")
+        })
+    }
+
+    pub fn try_cable(&self, name: &str) -> Option<Cable> {
+        self.cables.get(name).cloned()
+    }
+
+    /// Install a stateful SNAT / Conntrack table on a named cable.
+    pub fn attach_nat(
+        &self,
+        cable_name: &str,
+        wan_ip: &str,
+        outbound_dir: Direction,
+    ) -> Result<NatTable> {
+        let ip: Ipv4Addr = wan_ip
+            .parse()
+            .with_context(|| format!("invalid NAT WAN IP {wan_ip:?}"))?;
+        let cable = self
+            .try_cable(cable_name)
+            .ok_or_else(|| anyhow!("unknown cable {cable_name:?}"))?;
+        Ok(NatTable::attach(&cable, ip, outbound_dir))
+    }
+
+    /// Access the underlying L2 [`Fabric`].
+    pub fn fabric(&self) -> &Arc<Fabric> {
+        &self.fabric
+    }
+
+    /// Startup timing breakdown measured when this lab was constructed.
+    pub fn timings(&self) -> &LabTimings {
+        &self.timings
+    }
+
+    /// Flush any attached PCAPng capture file.
+    pub fn flush_pcap(&self) {
+        self.fabric.flush_pcap();
+    }
+
+    /// Gracefully shut down all guest VMs and fabric background threads.
+    pub fn shutdown(&self) {
+        self.fabric.shutdown();
+        for node in self.nodes.values() {
+            node.vm.shutdown();
+        }
+    }
+}
+
+impl Drop for Lab {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// Handle to one live Linux 7.x guest node inside a [`Lab`].
+pub struct Node {
+    name: String,
+    vm: Vm,
+    ips: Vec<Ipv4Addr>,
+    mac: [u8; 6],
+    mounted_dirs: Mutex<HashMap<PathBuf, String>>,
+    next_mount_idx: Mutex<usize>,
+}
+
+impl Node {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn ips(&self) -> &[Ipv4Addr] {
+        &self.ips
+    }
+
+    pub fn ip(&self) -> Option<Ipv4Addr> {
+        self.ips.first().copied()
+    }
+
+    pub fn mac(&self) -> [u8; 6] {
+        self.mac
+    }
+
+    /// Access the underlying `unkernel_rs::Vm` directly for advanced operations (VMI, mounts, etc.).
+    pub fn vm(&self) -> &Vm {
+        &self.vm
+    }
+
+    /// Run a shell command synchronously as `root` inside this guest Linux VM.
+    pub fn exec(&self, shell_cmd: &str) -> Result<ExecResult> {
+        let mut opts = ExecOptions::shell(shell_cmd);
+        opts.user = Some("root".to_string());
+        opts.timeout_ms = Some(30_000);
+        self.exec_options(&opts)
+    }
+
+    /// Run a command with full [`ExecOptions`] control.
+    pub fn exec_options(&self, opts: &ExecOptions) -> Result<ExecResult> {
+        self.vm
+            .exec(opts)
+            .map_err(|e| anyhow!("[{}] exec failed: {e}", self.name))
+    }
+
+    /// Spawn a streaming background shell command inside this guest Linux VM.
+    pub fn spawn_shell(&self, shell_cmd: &str) -> Result<GuestProcess> {
+        let opts = SpawnOptions::shell(shell_cmd);
+        GuestProcess::spawn(&self.vm, &self.name, &opts)
+    }
+
+    /// Spawn a streaming background program with arguments inside this guest Linux VM.
+    pub fn spawn(
+        &self,
+        program: impl Into<String>,
+        args: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Result<GuestProcess> {
+        let opts = SpawnOptions::new(program, args);
+        GuestProcess::spawn(&self.vm, &self.name, &opts)
+    }
+
+    /// Spawn with full [`SpawnOptions`] (custom env, cwd, user).
+    pub fn spawn_options(&self, opts: &SpawnOptions) -> Result<GuestProcess> {
+        GuestProcess::spawn(&self.vm, &self.name, opts)
+    }
+
+    /// Expose a compiled `aarch64-unknown-linux-musl` [`GuestBinary`] inside this guest via a
+    /// zero-copy read-only 9P2000.L mount and return its executable guest path.
+    pub fn install_binary(&self, bin: &GuestBinary) -> Result<String> {
+        let parent = bin
+            .host_path
+            .parent()
+            .ok_or_else(|| anyhow!("binary {} has no parent dir", bin.host_path.display()))?;
+        let canon_parent = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+        let file_name = bin
+            .host_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| anyhow!("invalid binary filename {}", bin.host_path.display()))?;
+
+        let mount_point = {
+            let mut dirs = self.mounted_dirs.lock().unwrap();
+            if let Some(existing) = dirs.get(&canon_parent) {
+                existing.clone()
+            } else {
+                let mut idx_guard = self.next_mount_idx.lock().unwrap();
+                let idx = *idx_guard;
+                *idx_guard += 1;
+                let guest_dir = format!("/wirebench/mounts/m{idx}");
+                self.vm
+                    .mount(&canon_parent, &guest_dir, true)
+                    .map_err(|e| {
+                        anyhow!(
+                            "[{}] mount {} -> {} failed: {e}",
+                            self.name,
+                            canon_parent.display(),
+                            guest_dir
+                        )
+                    })?;
+                dirs.insert(canon_parent, guest_dir.clone());
+                guest_dir
+            }
+        };
+
+        Ok(format!("{mount_point}/{file_name}"))
+    }
+
+    /// Install (if needed) and spawn an unmodified `aarch64-unknown-linux-musl` [`GuestBinary`]
+    /// as a live-streaming [`GuestProcess`].
+    pub fn spawn_binary(
+        &self,
+        bin: &GuestBinary,
+        args: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Result<GuestProcess> {
+        let guest_path = self.install_binary(bin)?;
+        self.spawn(guest_path, args)
+    }
+
+    /// Run a [`GuestBinary`] to completion synchronously and capture stdout/stderr/exit status.
+    pub fn run_binary(
+        &self,
+        bin: &GuestBinary,
+        args: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Result<ExecResult> {
+        let guest_path = self.install_binary(bin)?;
+        let mut opts = ExecOptions::new(guest_path, args);
+        opts.user = Some("root".to_string());
+        opts.timeout_ms = Some(30_000);
+        self.exec_options(&opts)
+    }
+
+    /// Write raw bytes to a file inside the guest Linux filesystem (with octal mode, e.g. `0o755`).
+    pub fn upload_file(&self, guest_path: &str, bytes: &[u8], mode: u32) -> Result<()> {
+        let parent = Path::new(guest_path)
+            .parent()
+            .and_then(|p| p.to_str())
+            .unwrap_or("/");
+        let cmd = format!(
+            "mkdir -p '{parent}' && cat > '{guest_path}' && chmod {:o} '{guest_path}'",
+            mode
+        );
+        let mut opts = ExecOptions::shell(cmd);
+        opts.user = Some("root".to_string());
+        opts.stdin = Some(bytes.to_vec());
+        opts.timeout_ms = Some(15_000);
+        let res = self.exec_options(&opts)?;
+        if res.exit_code != Some(0) {
+            bail!(
+                "[{}] upload_file({guest_path}) failed: {}",
+                self.name,
+                res.stderr_lossy()
+            );
+        }
+        Ok(())
+    }
+
+    /// Convenience helper to run BusyBox `ping` inside the guest Linux VM.
+    pub fn ping(&self, target: &str, count: u32, timeout_secs: u32) -> Result<ExecResult> {
+        self.exec(&format!("ping -c {count} -W {timeout_secs} {target}"))
+    }
+}
+
+fn allocate_mac(index: usize) -> [u8; 6] {
+    let hi = ((index + 1) >> 8) as u8;
+    let lo = ((index + 1) & 0xff) as u8;
+    [0x52, 0x54, 0x00, 0x10, hi, lo]
+}
+
+fn parse_cidr(cidr: &str) -> Result<SubnetIp> {
+    let (ip_str, prefix_str) = cidr
+        .split_once('/')
+        .ok_or_else(|| anyhow!("expected IPv4/prefix (e.g. 10.0.0.1/24), got {cidr:?}"))?;
+    let ip: Ipv4Addr = ip_str
+        .parse()
+        .with_context(|| format!("invalid IPv4 address {ip_str:?}"))?;
+    let prefix_len: u8 = prefix_str
+        .parse()
+        .with_context(|| format!("invalid prefix length {prefix_str:?}"))?;
+    if prefix_len > 32 {
+        bail!("prefix length {prefix_len} exceeds 32");
+    }
+    Ok(SubnetIp { ip, prefix_len })
+}

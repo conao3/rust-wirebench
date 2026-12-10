@@ -1,0 +1,1049 @@
+//! Graph-based L2 Virtual Network Fabric with per-cable fault injection, deterministic PRNG,
+//! packet inspection hooks, MTU/PMTUD enforcement, bandwidth pacing, virtual L2 switches,
+//! and PCAPng capture.
+
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, VecDeque};
+use std::fs::File;
+use std::net::Ipv4Addr;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::time::{Duration, Instant};
+
+use unkernel_rs::NetDevice;
+
+use crate::packet::{
+    ETH_ARP, ETH_HDR_LEN, ETH_IP, Ipv4Summary, PcapNgWriter, build_icmp_frag_needed, parse_arp,
+    parse_ethernet, parse_ipv4, rewrite_rx_mac, rewrite_tx_mac,
+};
+
+const MAX_RX_QUEUE_FRAMES: usize = 2048;
+const MAX_DELAYED_FRAMES: usize = 4096;
+const MAX_DELAYED_BYTES: usize = 16 << 20;
+
+/// Direction along a [`Cable`] between its two configured endpoints `(node_a, node_b)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Direction {
+    /// Endpoint A -> Endpoint B.
+    AtoB,
+    /// Endpoint B -> Endpoint A.
+    BtoA,
+}
+
+/// Action returned by a user-supplied [`Cable::on_packet`] inspection callback.
+#[derive(Debug, Clone)]
+pub enum PacketAction {
+    /// Forward the frame unmodified (still subject to cable drop/delay/MTU rules).
+    Forward,
+    /// Silently drop this frame.
+    Drop,
+    /// Forward with an additional one-way delay on top of the cable's configured delay.
+    Delay(Duration),
+    /// Replace the Ethernet frame bytes and forward.
+    Modify(Vec<u8>),
+}
+
+/// Metadata and raw Ethernet frame passed to [`Cable::on_packet`] callbacks.
+pub struct PacketContext<'a> {
+    pub cable: &'a str,
+    pub direction: Direction,
+    pub src_node: &'a str,
+    pub dst_node: &'a str,
+    pub ethertype: u16,
+    pub frame: &'a [u8],
+    pub ipv4: Option<Ipv4Summary>,
+}
+
+pub type PacketFilterFn = Arc<dyn Fn(&PacketContext<'_>) -> PacketAction + Send + Sync>;
+
+/// Per-direction fault configuration on a [`Cable`].
+#[derive(Debug, Clone)]
+pub struct LinkFaults {
+    /// When `true`, all frames are dropped as if the cable were physically unplugged.
+    pub cut: bool,
+    /// One-way propagation delay.
+    pub delay: Duration,
+    /// Uniform random jitter (`±jitter`) applied around `delay`.
+    pub jitter: Duration,
+    /// Packet drop probability in `0.0..=1.0`.
+    pub drop_rate: f64,
+    /// Packet duplication probability in `0.0..=1.0`.
+    pub duplicate_rate: f64,
+    /// Optional L3 MTU limit in bytes (frames with `frame.len() - 14 > mtu` are dropped).
+    pub mtu: Option<usize>,
+    /// When `true` and an IPv4 frame with DF=1 exceeds `mtu`, synthesize ICMP Type 3 Code 4
+    /// ("Fragmentation Needed") back to the sender so Linux PMTUD triggers.
+    pub icmp_frag_needed: bool,
+    /// Optional bandwidth ceiling in bytes/sec (adds serialization pacing delay).
+    pub bandwidth_bps: Option<u64>,
+}
+
+impl Default for LinkFaults {
+    fn default() -> Self {
+        Self {
+            cut: false,
+            delay: Duration::ZERO,
+            jitter: Duration::ZERO,
+            drop_rate: 0.0,
+            duplicate_rate: 0.0,
+            mtu: None,
+            icmp_frag_needed: false,
+            bandwidth_bps: None,
+        }
+    }
+}
+
+/// Live counters for a [`Cable`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CableStats {
+    pub frames_a_to_b: u64,
+    pub frames_b_to_a: u64,
+    pub bytes_a_to_b: u64,
+    pub bytes_b_to_a: u64,
+    pub dropped_cut: u64,
+    pub dropped_loss: u64,
+    pub dropped_mtu: u64,
+    pub dropped_filter: u64,
+    pub delayed_frames: u64,
+    pub duplicated_frames: u64,
+    pub icmp_frag_needed_sent: u64,
+}
+
+impl CableStats {
+    pub fn total_frames(&self) -> u64 {
+        self.frames_a_to_b + self.frames_b_to_a
+    }
+
+    pub fn total_dropped(&self) -> u64 {
+        self.dropped_cut + self.dropped_loss + self.dropped_mtu + self.dropped_filter
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct SubnetIp {
+    pub ip: Ipv4Addr,
+    pub prefix_len: u8,
+}
+
+impl SubnetIp {
+    pub fn contains(&self, other: Ipv4Addr) -> bool {
+        let mask = if self.prefix_len == 0 {
+            0u32
+        } else {
+            !0u32 << (32 - self.prefix_len.min(32))
+        };
+        (u32::from(self.ip) & mask) == (u32::from(other) & mask)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EndpointKind {
+    Vm,
+    Switch,
+}
+
+struct EndpointState {
+    name: String,
+    kind: EndpointKind,
+    logical_mac: [u8; 6],
+    /// Wire MAC currently programmed into the guest's `eth0`. If a VM was restored from a
+    /// `RamSnapshot` whose kernel still uses the snapshot's boot MAC, `FabricPort` translates
+    /// transparently between `wire_mac` and `logical_mac`.
+    wire_mac: [u8; 6],
+    ips: Vec<SubnetIp>,
+    cables: Vec<usize>,
+    rx_queue: VecDeque<Vec<u8>>,
+    raise_irq: Option<Arc<dyn Fn() + Send + Sync>>,
+    closed: bool,
+    /// For `EndpointKind::Switch`: learned `mac -> cable_id` forwarding table.
+    mac_table: HashMap<[u8; 6], usize>,
+}
+
+struct CableState {
+    name: String,
+    node_a: usize,
+    node_b: usize,
+    faults_a_to_b: LinkFaults,
+    faults_b_to_a: LinkFaults,
+    filter: Option<PacketFilterFn>,
+    stats: CableStats,
+    prng_state: u64,
+    next_free_a_to_b: Instant,
+    next_free_b_to_a: Instant,
+}
+
+impl CableState {
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.prng_state;
+        if x == 0 {
+            x = 0x9e37_79b9_7f4a_7c15;
+        }
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.prng_state = x;
+        x.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    }
+
+    fn next_f64(&mut self) -> f64 {
+        // Uniform in [0.0, 1.0)
+        (self.next_u64() >> 11) as f64 / ((1u64 << 53) as f64)
+    }
+
+    fn peer_of(&self, node_id: usize) -> Option<(usize, Direction)> {
+        if node_id == self.node_a {
+            Some((self.node_b, Direction::AtoB))
+        } else if node_id == self.node_b {
+            Some((self.node_a, Direction::BtoA))
+        } else {
+            None
+        }
+    }
+
+    fn faults(&self, dir: Direction) -> &LinkFaults {
+        match dir {
+            Direction::AtoB => &self.faults_a_to_b,
+            Direction::BtoA => &self.faults_b_to_a,
+        }
+    }
+
+    fn next_free_mut(&mut self, dir: Direction) -> &mut Instant {
+        match dir {
+            Direction::AtoB => &mut self.next_free_a_to_b,
+            Direction::BtoA => &mut self.next_free_b_to_a,
+        }
+    }
+}
+
+struct FabricInner {
+    endpoints: Vec<EndpointState>,
+    cables: Vec<CableState>,
+    mac_to_endpoint: HashMap<[u8; 6], usize>,
+    pcap: Option<PcapNgWriter>,
+}
+
+type ScheduledDelivery = (Instant, u64, usize, usize, usize, Vec<u8>); // (due, seq, cable_id, ingress_cable_id, dst_endpoint_id, frame)
+
+#[derive(Default)]
+struct DelayQueueState {
+    heap: BinaryHeap<Reverse<ScheduledDelivery>>,
+    bytes: usize,
+    seq: u64,
+    started: bool,
+    stopped: bool,
+}
+
+#[derive(Default)]
+struct DelayScheduler {
+    state: Mutex<DelayQueueState>,
+    wake: Condvar,
+}
+
+impl DelayScheduler {
+    fn next_due(&self) -> Option<ScheduledDelivery> {
+        let mut st = self.state.lock().unwrap();
+        while !st.stopped {
+            let Some(Reverse((due, ..))) = st.heap.peek() else {
+                st = self.wake.wait(st).unwrap();
+                continue;
+            };
+            let wait = due.saturating_duration_since(Instant::now());
+            if wait.is_zero() {
+                let Reverse(item) = st.heap.pop()?;
+                st.bytes = st.bytes.saturating_sub(item.5.len());
+                return Some(item);
+            }
+            let (next, _) = self
+                .wake
+                .wait_timeout(st, wait.min(Duration::from_secs(60)))
+                .unwrap();
+            st = next;
+        }
+        None
+    }
+}
+
+/// Core in-process L2 virtual network fabric connecting all nodes and cables of a [`crate::Lab`].
+pub struct Fabric {
+    seed: u64,
+    inner: Mutex<FabricInner>,
+    delayed: Arc<DelayScheduler>,
+    total_frames: AtomicU64,
+    shutdown_flag: AtomicBool,
+}
+
+impl Drop for Fabric {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+impl Fabric {
+    pub fn new(seed: u64) -> Arc<Self> {
+        Arc::new(Self {
+            seed,
+            inner: Mutex::new(FabricInner {
+                endpoints: Vec::new(),
+                cables: Vec::new(),
+                mac_to_endpoint: HashMap::new(),
+                pcap: None,
+            }),
+            delayed: Arc::new(DelayScheduler::default()),
+            total_frames: AtomicU64::new(0),
+            shutdown_flag: AtomicBool::new(false),
+        })
+    }
+
+    pub fn shutdown(&self) {
+        if self.shutdown_flag.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        {
+            let mut st = self.delayed.state.lock().unwrap();
+            st.stopped = true;
+            st.heap.clear();
+            st.bytes = 0;
+            self.delayed.wake.notify_all();
+        }
+        let mut inner = self.inner.lock().unwrap();
+        for ep in &mut inner.endpoints {
+            ep.closed = true;
+            ep.rx_queue.clear();
+        }
+        if let Some(pcap) = inner.pcap.as_mut() {
+            pcap.flush();
+        }
+    }
+
+    pub fn attach_pcap(&self, file: File) -> std::io::Result<()> {
+        let writer = PcapNgWriter::new(file, "wirebench0")?;
+        self.inner.lock().unwrap().pcap = Some(writer);
+        Ok(())
+    }
+
+    pub fn flush_pcap(&self) {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(pcap) = inner.pcap.as_mut() {
+            pcap.flush();
+        }
+    }
+
+    pub fn total_frames(&self) -> u64 {
+        self.total_frames.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn add_endpoint(
+        &self,
+        name: String,
+        kind: EndpointKind,
+        logical_mac: [u8; 6],
+        ips: Vec<SubnetIp>,
+    ) -> usize {
+        let mut inner = self.inner.lock().unwrap();
+        let id = inner.endpoints.len();
+        inner.endpoints.push(EndpointState {
+            name,
+            kind,
+            logical_mac,
+            wire_mac: logical_mac,
+            ips,
+            cables: Vec::new(),
+            rx_queue: VecDeque::new(),
+            raise_irq: None,
+            closed: false,
+            mac_table: HashMap::new(),
+        });
+        if kind == EndpointKind::Vm {
+            inner.mac_to_endpoint.insert(logical_mac, id);
+        }
+        id
+    }
+
+    pub(crate) fn add_cable(self: &Arc<Self>, name: String, node_a: usize, node_b: usize) -> Cable {
+        let mut inner = self.inner.lock().unwrap();
+        let id = inner.cables.len();
+        let now = Instant::now();
+        let cable_seed = self
+            .seed
+            .wrapping_add(((id as u64) + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+            ^ 0xa076_1d64_78bd_642f;
+        inner.cables.push(CableState {
+            name: name.clone(),
+            node_a,
+            node_b,
+            faults_a_to_b: LinkFaults::default(),
+            faults_b_to_a: LinkFaults::default(),
+            filter: None,
+            stats: CableStats::default(),
+            prng_state: if cable_seed == 0 { 1 } else { cable_seed },
+            next_free_a_to_b: now,
+            next_free_b_to_a: now,
+        });
+        inner.endpoints[node_a].cables.push(id);
+        inner.endpoints[node_b].cables.push(id);
+        Cable {
+            fabric: Arc::clone(self),
+            cable_id: id,
+            name,
+        }
+    }
+
+    pub(crate) fn attach_vm_port(
+        self: &Arc<Self>,
+        endpoint_id: usize,
+        wire_mac: [u8; 6],
+        raise_irq: Arc<dyn Fn() + Send + Sync>,
+    ) -> Arc<FabricPort> {
+        let logical_mac = {
+            let mut inner = self.inner.lock().unwrap();
+            let ep = &mut inner.endpoints[endpoint_id];
+            ep.wire_mac = wire_mac;
+            ep.raise_irq = Some(raise_irq);
+            ep.closed = false;
+            ep.logical_mac
+        };
+        Arc::new(FabricPort {
+            fabric: Arc::clone(self),
+            endpoint_id,
+            logical_mac,
+        })
+    }
+
+    pub(crate) fn set_endpoint_wire_mac(&self, endpoint_id: usize, wire_mac: [u8; 6]) {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(ep) = inner.endpoints.get_mut(endpoint_id) {
+            ep.wire_mac = wire_mac;
+        }
+    }
+
+    fn transmit_from_vm(self: &Arc<Self>, src_id: usize, raw_frame: &[u8]) {
+        if !(ETH_HDR_LEN..=65535).contains(&raw_frame.len()) {
+            return;
+        }
+        // Normalize guest wire MAC -> logical MAC before switching
+        let frame = {
+            let inner = self.inner.lock().unwrap();
+            let Some(ep) = inner.endpoints.get(src_id) else {
+                return;
+            };
+            if ep.closed {
+                return;
+            }
+            if ep.wire_mac != ep.logical_mac {
+                rewrite_tx_mac(raw_frame, ep.wire_mac, ep.logical_mac)
+            } else {
+                raw_frame.to_vec()
+            }
+        };
+
+        let Some((dst_mac, src_mac, ethertype)) = parse_ethernet(&frame) else {
+            return;
+        };
+
+        // Determine candidate cables leaving `src_id`
+        let target_cables: Vec<(usize, usize, Direction)> = {
+            let mut inner = self.inner.lock().unwrap();
+            if (src_mac[0] & 1) == 0 {
+                inner.mac_to_endpoint.insert(src_mac, src_id);
+            }
+            let Some(src_ep) = inner.endpoints.get(src_id) else {
+                return;
+            };
+            if src_ep.closed || src_ep.cables.is_empty() {
+                return;
+            }
+            let attached = src_ep.cables.clone();
+            if attached.len() == 1 {
+                let cid = attached[0];
+                inner.cables[cid]
+                    .peer_of(src_id)
+                    .map(|(peer, dir)| vec![(cid, peer, dir)])
+                    .unwrap_or_default()
+            } else {
+                // Multi-cable node (e.g. Linux router on single eth0 with isolated L2 cables):
+                // 1) Unicast to known peer MAC -> send ONLY on cable reaching that peer
+                let is_bcast = (dst_mac[0] & 1) == 1;
+                if !is_bcast
+                    && let Some(&dst_ep_id) = inner.mac_to_endpoint.get(&dst_mac)
+                    && let Some(matched) = attached.iter().find_map(|&cid| {
+                        let (peer, dir) = inner.cables[cid].peer_of(src_id)?;
+                        let is_match = peer == dst_ep_id
+                            || (inner.endpoints[peer].kind == EndpointKind::Switch
+                                && inner.endpoints[peer].mac_table.contains_key(&dst_mac));
+                        is_match.then_some((cid, peer, dir))
+                    })
+                {
+                    vec![matched]
+                } else if ethertype == ETH_ARP
+                    && let Some(arp) = parse_arp(&frame)
+                {
+                    // 2) ARP request/reply: prefer cable whose peer owns or matches target_ip's subnet
+                    let matching: Vec<(usize, usize, Direction)> = attached
+                        .iter()
+                        .filter_map(|&cid| {
+                            let (peer, dir) = inner.cables[cid].peer_of(src_id)?;
+                            let peer_ep = &inner.endpoints[peer];
+                            let matches_ip = peer_ep.ips.iter().any(|s| s.ip == arp.target_ip)
+                                || peer_ep.ips.iter().any(|s| s.contains(arp.target_ip))
+                                || peer_ep.kind == EndpointKind::Switch;
+                            matches_ip.then_some((cid, peer, dir))
+                        })
+                        .collect();
+                    if !matching.is_empty() {
+                        matching
+                    } else {
+                        attached
+                            .iter()
+                            .filter_map(|&cid| {
+                                inner.cables[cid]
+                                    .peer_of(src_id)
+                                    .map(|(peer, dir)| (cid, peer, dir))
+                            })
+                            .collect()
+                    }
+                } else {
+                    // 3) Broadcast / unknown -> flood all attached cables
+                    attached
+                        .iter()
+                        .filter_map(|&cid| {
+                            inner.cables[cid]
+                                .peer_of(src_id)
+                                .map(|(peer, dir)| (cid, peer, dir))
+                        })
+                        .collect()
+                }
+            }
+        };
+
+        for (cable_id, dst_id, dir) in target_cables {
+            self.traverse_cable(cable_id, src_id, dst_id, dir, frame.clone(), 0);
+        }
+    }
+
+    fn traverse_cable(
+        self: &Arc<Self>,
+        cable_id: usize,
+        src_id: usize,
+        dst_id: usize,
+        dir: Direction,
+        mut frame: Vec<u8>,
+        hop_depth: u8,
+    ) {
+        if hop_depth > 8 {
+            return;
+        }
+        let Some((_, _, ethertype)) = parse_ethernet(&frame) else {
+            return;
+        };
+
+        // Snapshot filter + names without holding lock while invoking user callback
+        let (cable_name, src_name, dst_name, filter) = {
+            let inner = self.inner.lock().unwrap();
+            let c = &inner.cables[cable_id];
+            (
+                c.name.clone(),
+                inner.endpoints[src_id].name.clone(),
+                inner.endpoints[dst_id].name.clone(),
+                c.filter.clone(),
+            )
+        };
+
+        let mut extra_delay = Duration::ZERO;
+        if let Some(cb) = filter {
+            let ipv4 = parse_ipv4(&frame);
+            let ctx = PacketContext {
+                cable: &cable_name,
+                direction: dir,
+                src_node: &src_name,
+                dst_node: &dst_name,
+                ethertype,
+                frame: &frame,
+                ipv4,
+            };
+            match cb(&ctx) {
+                PacketAction::Forward => {}
+                PacketAction::Drop => {
+                    let mut inner = self.inner.lock().unwrap();
+                    inner.cables[cable_id].stats.dropped_filter += 1;
+                    return;
+                }
+                PacketAction::Delay(d) => {
+                    extra_delay = d;
+                }
+                PacketAction::Modify(new_frame) => {
+                    if new_frame.len() < ETH_HDR_LEN {
+                        let mut inner = self.inner.lock().unwrap();
+                        inner.cables[cable_id].stats.dropped_filter += 1;
+                        return;
+                    }
+                    frame = new_frame;
+                }
+            }
+        }
+
+        let mut icmp_reply: Option<(usize, Vec<u8>)> = None;
+        let mut copies: usize = 1;
+        let total_delay: Duration;
+
+        {
+            let mut inner = self.inner.lock().unwrap();
+            let FabricInner {
+                endpoints,
+                cables,
+                pcap,
+                ..
+            } = &mut *inner;
+
+            let cable = &mut cables[cable_id];
+            let faults = cable.faults(dir).clone();
+
+            if faults.cut {
+                cable.stats.dropped_cut += 1;
+                return;
+            }
+
+            // MTU enforcement on L3 payload
+            if let Some(mtu) = faults.mtu {
+                let l3_len = frame.len().saturating_sub(ETH_HDR_LEN);
+                if ethertype == ETH_IP && l3_len > mtu {
+                    cable.stats.dropped_mtu += 1;
+                    if faults.icmp_frag_needed
+                        && let Some(ip) = parse_ipv4(&frame)
+                        && ip.dont_fragment
+                    {
+                        let responder_mac = endpoints[dst_id].logical_mac;
+                        let responder_ip = endpoints[dst_id]
+                            .ips
+                            .first()
+                            .map(|s| s.ip)
+                            .unwrap_or(Ipv4Addr::new(169, 254, 0, 1));
+                        if let Some(icmp) = build_icmp_frag_needed(
+                            &frame,
+                            responder_mac,
+                            responder_ip,
+                            mtu.min(u16::MAX as usize) as u16,
+                        ) {
+                            cable.stats.icmp_frag_needed_sent += 1;
+                            icmp_reply = Some((src_id, icmp));
+                        }
+                    }
+                    drop(inner);
+                    if let Some((target_id, reply)) = icmp_reply {
+                        self.deliver_to_endpoint(cable_id, target_id, reply, hop_depth + 1);
+                    }
+                    return;
+                }
+            }
+
+            // Probabilistic packet drop
+            if faults.drop_rate > 0.0 {
+                let drop_hit = faults.drop_rate >= 1.0 || cable.next_f64() < faults.drop_rate;
+                if drop_hit {
+                    cable.stats.dropped_loss += 1;
+                    return;
+                }
+            }
+
+            // Probabilistic packet duplication
+            if faults.duplicate_rate > 0.0 {
+                let dup_hit =
+                    faults.duplicate_rate >= 1.0 || cable.next_f64() < faults.duplicate_rate;
+                if dup_hit {
+                    copies = 2;
+                    cable.stats.duplicated_frames += 1;
+                }
+            }
+
+            // Compute latency: base delay + jitter + bandwidth serialization + filter extra delay
+            let mut delay = faults.delay.saturating_add(extra_delay);
+            if !faults.jitter.is_zero() {
+                let jitter_ns = faults.jitter.as_nanos().min(u64::MAX as u128) as u64;
+                let span = jitter_ns.saturating_mul(2).saturating_add(1);
+                let offset = (cable.next_u64() % span) as i128 - (jitter_ns as i128);
+                let base_ns = delay.as_nanos() as i128 + offset;
+                delay = Duration::from_nanos(base_ns.max(0) as u64);
+            }
+            if let Some(bps) = faults.bandwidth_bps
+                && bps > 0
+            {
+                let serial_ns = ((frame.len() as u128) * 1_000_000_000u128) / (bps as u128);
+                let serial = Duration::from_nanos(serial_ns.min(u64::MAX as u128) as u64);
+                let now = Instant::now();
+                let next_free = cable.next_free_mut(dir);
+                let start = (*next_free).max(now);
+                let finish = start + serial;
+                *next_free = finish;
+                let pacing_wait = finish.saturating_duration_since(now);
+                delay = delay.saturating_add(pacing_wait);
+            }
+            total_delay = delay;
+
+            // Update stats & PCAPng
+            match dir {
+                Direction::AtoB => {
+                    cable.stats.frames_a_to_b += 1;
+                    cable.stats.bytes_a_to_b += frame.len() as u64;
+                }
+                Direction::BtoA => {
+                    cable.stats.frames_b_to_a += 1;
+                    cable.stats.bytes_b_to_a += frame.len() as u64;
+                }
+            }
+            if !total_delay.is_zero() {
+                cable.stats.delayed_frames += 1;
+            }
+            if let Some(w) = pcap.as_mut() {
+                w.write_packet(&frame, &format!("{cable_name}:{src_name}->{dst_name}"));
+            }
+            self.total_frames.fetch_add(1, Ordering::Relaxed);
+        }
+
+        for _ in 0..copies {
+            let f = frame.clone();
+            if total_delay.is_zero() {
+                self.deliver_to_endpoint(cable_id, dst_id, f, hop_depth + 1);
+            } else {
+                self.schedule_delayed(cable_id, dst_id, total_delay, f);
+            }
+        }
+    }
+
+    fn schedule_delayed(
+        self: &Arc<Self>,
+        cable_id: usize,
+        dst_id: usize,
+        delay: Duration,
+        frame: Vec<u8>,
+    ) {
+        let Some(due) = Instant::now().checked_add(delay) else {
+            return;
+        };
+        let mut st = self.delayed.state.lock().unwrap();
+        if st.stopped
+            || st.heap.len() >= MAX_DELAYED_FRAMES
+            || frame.len() > MAX_DELAYED_BYTES.saturating_sub(st.bytes)
+        {
+            return;
+        }
+        if !st.started {
+            let weak: Weak<Fabric> = Arc::downgrade(self);
+            let sched = Arc::clone(&self.delayed);
+            if std::thread::Builder::new()
+                .name("wirebench-fabric-delay".into())
+                .spawn(move || {
+                    while let Some((_, _, cid, _, target_id, pkt)) = sched.next_due() {
+                        let Some(fab) = weak.upgrade() else {
+                            break;
+                        };
+                        fab.deliver_delayed(cid, target_id, pkt);
+                    }
+                })
+                .is_err()
+            {
+                return;
+            }
+            st.started = true;
+        }
+        st.bytes += frame.len();
+        let seq = st.seq;
+        st.seq = seq.wrapping_add(1);
+        st.heap
+            .push(Reverse((due, seq, cable_id, cable_id, dst_id, frame)));
+        self.delayed.wake.notify_one();
+    }
+
+    fn deliver_delayed(self: &Arc<Self>, cable_id: usize, dst_id: usize, frame: Vec<u8>) {
+        // Re-check whether the cable was cut while the frame was in flight
+        let still_cut = {
+            let inner = self.inner.lock().unwrap();
+            let c = &inner.cables[cable_id];
+            let dir = if dst_id == c.node_b {
+                Direction::AtoB
+            } else {
+                Direction::BtoA
+            };
+            c.faults(dir).cut
+        };
+        if still_cut {
+            let mut inner = self.inner.lock().unwrap();
+            inner.cables[cable_id].stats.dropped_cut += 1;
+            return;
+        }
+        self.deliver_to_endpoint(cable_id, dst_id, frame, 1);
+    }
+
+    fn deliver_to_endpoint(
+        self: &Arc<Self>,
+        ingress_cable_id: usize,
+        dst_id: usize,
+        frame: Vec<u8>,
+        hop_depth: u8,
+    ) {
+        let mut switch_forwards: Vec<(usize, usize, Direction)> = Vec::new();
+        let mut irq_to_raise: Option<Arc<dyn Fn() + Send + Sync>> = None;
+
+        {
+            let mut inner = self.inner.lock().unwrap();
+            let kind = inner.endpoints[dst_id].kind;
+            match kind {
+                EndpointKind::Vm => {
+                    let ep = &mut inner.endpoints[dst_id];
+                    if ep.closed {
+                        return;
+                    }
+                    let delivered = if ep.wire_mac != ep.logical_mac {
+                        rewrite_rx_mac(&frame, ep.logical_mac, ep.wire_mac)
+                    } else {
+                        frame.clone()
+                    };
+                    if ep.rx_queue.len() < MAX_RX_QUEUE_FRAMES {
+                        ep.rx_queue.push_back(delivered);
+                        irq_to_raise = ep.raise_irq.clone();
+                    }
+                }
+                EndpointKind::Switch => {
+                    if let Some((dst_mac, src_mac, _)) = parse_ethernet(&frame) {
+                        if (src_mac[0] & 1) == 0 {
+                            inner.endpoints[dst_id]
+                                .mac_table
+                                .insert(src_mac, ingress_cable_id);
+                        }
+                        let is_bcast = (dst_mac[0] & 1) == 1;
+                        let known_out = if is_bcast {
+                            None
+                        } else {
+                            inner.endpoints[dst_id].mac_table.get(&dst_mac).copied()
+                        };
+                        match known_out {
+                            Some(out_cid) if out_cid != ingress_cable_id => {
+                                if let Some((peer, dir)) = inner.cables[out_cid].peer_of(dst_id) {
+                                    switch_forwards.push((out_cid, peer, dir));
+                                }
+                            }
+                            Some(_) => {
+                                // Destined back to ingress cable -> drop
+                            }
+                            None => {
+                                let attached = inner.endpoints[dst_id].cables.clone();
+                                for out_cid in attached {
+                                    if out_cid == ingress_cable_id {
+                                        continue;
+                                    }
+                                    if let Some((peer, dir)) = inner.cables[out_cid].peer_of(dst_id)
+                                    {
+                                        switch_forwards.push((out_cid, peer, dir));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(irq) = irq_to_raise {
+            (irq)();
+        }
+        for (out_cid, peer_id, dir) in switch_forwards {
+            self.traverse_cable(out_cid, dst_id, peer_id, dir, frame.clone(), hop_depth + 1);
+        }
+    }
+}
+
+/// Guest-side [`NetDevice`] implementation wiring one Linux VM's `eth0` into a [`Fabric`].
+pub struct FabricPort {
+    fabric: Arc<Fabric>,
+    endpoint_id: usize,
+    logical_mac: [u8; 6],
+}
+
+impl NetDevice for FabricPort {
+    fn mac(&self) -> [u8; 6] {
+        self.logical_mac
+    }
+
+    fn rx_len(&self) -> usize {
+        let inner = self.fabric.inner.lock().unwrap();
+        inner
+            .endpoints
+            .get(self.endpoint_id)
+            .and_then(|ep| ep.rx_queue.front().map(|f| f.len()))
+            .unwrap_or(0)
+    }
+
+    fn recv_frame(&self) -> Option<Vec<u8>> {
+        let mut inner = self.fabric.inner.lock().unwrap();
+        inner
+            .endpoints
+            .get_mut(self.endpoint_id)?
+            .rx_queue
+            .pop_front()
+    }
+
+    fn send_frame(&self, frame: &[u8]) {
+        self.fabric.transmit_from_vm(self.endpoint_id, frame);
+    }
+
+    fn shutdown(&self) {
+        let mut inner = self.fabric.inner.lock().unwrap();
+        if let Some(ep) = inner.endpoints.get_mut(self.endpoint_id) {
+            ep.closed = true;
+            ep.rx_queue.clear();
+        }
+    }
+}
+
+/// Live handle to a virtual L2 Ethernet cable connecting two nodes (or a node and a virtual switch).
+///
+/// Cheaply cloneable (`Arc`-backed) and thread-safe: tests can call `cut()`, `reconnect()`,
+/// `set_delay()`, `set_drop_rate()`, `set_mtu()`, or `on_packet()` live while guest binaries
+/// are communicating across the cable.
+#[derive(Clone)]
+pub struct Cable {
+    fabric: Arc<Fabric>,
+    cable_id: usize,
+    name: String,
+}
+
+impl std::fmt::Debug for Cable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Cable")
+            .field("id", &self.cable_id)
+            .field("name", &self.name)
+            .finish()
+    }
+}
+
+impl Cable {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Unplug the virtual cable in both directions (100% packet drop).
+    pub fn cut(&self) {
+        self.set_cut(true);
+    }
+
+    /// Reconnect the virtual cable in both directions.
+    pub fn reconnect(&self) {
+        self.set_cut(false);
+    }
+
+    pub fn set_cut(&self, cut: bool) {
+        let mut inner = self.fabric.inner.lock().unwrap();
+        let c = &mut inner.cables[self.cable_id];
+        c.faults_a_to_b.cut = cut;
+        c.faults_b_to_a.cut = cut;
+    }
+
+    pub fn is_cut(&self) -> bool {
+        let inner = self.fabric.inner.lock().unwrap();
+        let c = &inner.cables[self.cable_id];
+        c.faults_a_to_b.cut && c.faults_b_to_a.cut
+    }
+
+    /// Set symmetric one-way propagation delay (RTT increases by ~`2 * delay`).
+    pub fn set_delay(&self, delay: Duration) {
+        let mut inner = self.fabric.inner.lock().unwrap();
+        let c = &mut inner.cables[self.cable_id];
+        c.faults_a_to_b.delay = delay;
+        c.faults_b_to_a.delay = delay;
+    }
+
+    /// Set symmetric uniform random jitter (`±jitter`) around the configured delay.
+    pub fn set_jitter(&self, jitter: Duration) {
+        let mut inner = self.fabric.inner.lock().unwrap();
+        let c = &mut inner.cables[self.cable_id];
+        c.faults_a_to_b.jitter = jitter;
+        c.faults_b_to_a.jitter = jitter;
+    }
+
+    /// Set symmetric packet drop probability (`0.0..=1.0`, clamped).
+    pub fn set_drop_rate(&self, rate: f64) {
+        let rate = rate.clamp(0.0, 1.0);
+        let mut inner = self.fabric.inner.lock().unwrap();
+        let c = &mut inner.cables[self.cable_id];
+        c.faults_a_to_b.drop_rate = rate;
+        c.faults_b_to_a.drop_rate = rate;
+    }
+
+    /// Set symmetric packet duplication probability (`0.0..=1.0`, clamped).
+    pub fn set_duplicate_rate(&self, rate: f64) {
+        let rate = rate.clamp(0.0, 1.0);
+        let mut inner = self.fabric.inner.lock().unwrap();
+        let c = &mut inner.cables[self.cable_id];
+        c.faults_a_to_b.duplicate_rate = rate;
+        c.faults_b_to_a.duplicate_rate = rate;
+    }
+
+    /// Enforce an L3 MTU ceiling (bytes) in both directions by silently dropping larger IPv4 frames.
+    /// Pass `None` to remove the limit.
+    pub fn set_mtu(&self, mtu: Option<usize>) {
+        let mut inner = self.fabric.inner.lock().unwrap();
+        let c = &mut inner.cables[self.cable_id];
+        c.faults_a_to_b.mtu = mtu;
+        c.faults_b_to_a.mtu = mtu;
+        c.faults_a_to_b.icmp_frag_needed = false;
+        c.faults_b_to_a.icmp_frag_needed = false;
+    }
+
+    /// Enforce an L3 MTU ceiling and send ICMP Type 3 Code 4 ("Fragmentation Needed") back to
+    /// senders when IPv4 DF=1 is set, enabling real Linux Path MTU Discovery (PMTUD) tests.
+    pub fn set_mtu_with_pmtud(&self, mtu: usize) {
+        let mut inner = self.fabric.inner.lock().unwrap();
+        let c = &mut inner.cables[self.cable_id];
+        c.faults_a_to_b.mtu = Some(mtu);
+        c.faults_b_to_a.mtu = Some(mtu);
+        c.faults_a_to_b.icmp_frag_needed = true;
+        c.faults_b_to_a.icmp_frag_needed = true;
+    }
+
+    /// Cap symmetric link bandwidth in bytes per second (e.g., `125_000` for ~1 Mbps).
+    pub fn set_bandwidth_bps(&self, bytes_per_sec: Option<u64>) {
+        let mut inner = self.fabric.inner.lock().unwrap();
+        let c = &mut inner.cables[self.cable_id];
+        c.faults_a_to_b.bandwidth_bps = bytes_per_sec;
+        c.faults_b_to_a.bandwidth_bps = bytes_per_sec;
+    }
+
+    /// Configure asymmetric faults for one direction (`Direction::AtoB` or `Direction::BtoA`).
+    pub fn set_direction_faults(&self, dir: Direction, faults: LinkFaults) {
+        let mut inner = self.fabric.inner.lock().unwrap();
+        let c = &mut inner.cables[self.cable_id];
+        match dir {
+            Direction::AtoB => c.faults_a_to_b = faults,
+            Direction::BtoA => c.faults_b_to_a = faults,
+        }
+    }
+
+    /// Reset all faults (reconnect, zero delay/jitter/loss/MTU/bandwidth, clear packet filter).
+    pub fn clear_faults(&self) {
+        let mut inner = self.fabric.inner.lock().unwrap();
+        let c = &mut inner.cables[self.cable_id];
+        c.faults_a_to_b = LinkFaults::default();
+        c.faults_b_to_a = LinkFaults::default();
+        c.filter = None;
+    }
+
+    /// Attach a custom Rust packet inspection/filter hook invoked for every L2 frame traversing
+    /// this cable.
+    pub fn on_packet<F>(&self, callback: F)
+    where
+        F: Fn(&PacketContext<'_>) -> PacketAction + Send + Sync + 'static,
+    {
+        let mut inner = self.fabric.inner.lock().unwrap();
+        inner.cables[self.cable_id].filter = Some(Arc::new(callback));
+    }
+
+    /// Remove any registered [`Cable::on_packet`] hook.
+    pub fn clear_packet_filter(&self) {
+        let mut inner = self.fabric.inner.lock().unwrap();
+        inner.cables[self.cable_id].filter = None;
+    }
+
+    /// Snapshot live frame and drop counters for this cable.
+    pub fn stats(&self) -> CableStats {
+        let inner = self.fabric.inner.lock().unwrap();
+        inner.cables[self.cable_id].stats.clone()
+    }
+}

@@ -1,0 +1,134 @@
+--- /home/conao/ghq/github.com/NJannasch/unkernel-rs/src/host.rs	2026-12-10 23:37:01.195766682 +0900
++++ /home/conao/ghq/github.com/conao3/rust-wirebench/crates/wirebench-unkernel/src/host.rs	2026-12-11 00:32:08.858919638 +0900
+@@ -161,6 +161,33 @@
+     }
+ }
+ 
++type NetDeviceBuilderFn =
++    Arc<dyn Fn(Arc<dyn Fn() + Send + Sync>) -> Arc<dyn NetDevice> + Send + Sync>;
++
++/// Factory callback invoked during VM boot/restore to build a custom [`NetDevice`]
++/// wired to the VM's `IRQ_NET_BIT` interrupt trigger.
++#[derive(Clone)]
++pub struct NetDeviceFactory(NetDeviceBuilderFn);
++
++impl NetDeviceFactory {
++    pub fn new<F>(f: F) -> Self
++    where
++        F: Fn(Arc<dyn Fn() + Send + Sync>) -> Arc<dyn NetDevice> + Send + Sync + 'static,
++    {
++        Self(Arc::new(f))
++    }
++
++    pub fn build(&self, raise_irq: Arc<dyn Fn() + Send + Sync>) -> Arc<dyn NetDevice> {
++        (self.0)(raise_irq)
++    }
++}
++
++impl std::fmt::Debug for NetDeviceFactory {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.write_str("NetDeviceFactory(<fn>)")
++    }
++}
++
+ /// Configuration for booting a Linux VM inside `wasmtime`.
+ #[derive(Debug, Clone)]
+ pub struct VmConfig {
+@@ -195,6 +222,9 @@
+     pub workspace_snapshots: Vec<WorkspaceSnapshot>,
+     /// Opt-in outbound user-space networking (air-gapped by default).
+     pub net: NetConfig,
++    /// Optional custom L2 [`NetDevice`] factory wired to the guest VM's `eth0` driver and
++    /// `IRQ_NET_BIT`. Takes precedence over `switch` and `net` when set.
++    pub net_device: Option<NetDeviceFactory>,
+     /// Optional virtual Layer-2 switch port for multi-VM labs (enables guest `eth0` even when
+     /// outbound NAT `net.enabled` is false).
+     pub switch: Option<SwitchAttachment>,
+@@ -234,6 +264,7 @@
+             data_disk_snapshot_state: None,
+             workspace_snapshots: Vec::new(),
+             net: NetConfig::default(),
++            net_device: None,
+             switch: None,
+             monitor: MonitorConfig::default(),
+             vm_timeout: None,
+@@ -665,6 +696,15 @@
+         Vm::restore_ram_snapshot(self, net, monitor)
+     }
+ 
++    /// Restore a live Linux VM from this RAM checkpoint while customizing the restored [`VmConfig`]
++    /// (for example, attaching a fresh [`NetDeviceFactory`], [`SwitchAttachment`], or host mounts).
++    pub fn restore_with_config(
++        &self,
++        customize: impl FnOnce(&mut VmConfig),
++    ) -> Result<Vm> {
++        Vm::restore_ram_snapshot_with_config(self, customize)
++    }
++
+     /// Save this live-RAM checkpoint to a gzip-compressed `.ukram` file on disk.
+     pub fn save(&self, path: impl AsRef<std::path::Path>) -> Result<()> {
+         use flate2::Compression;
+@@ -2803,13 +2843,23 @@
+         net: Option<NetConfig>,
+         monitor: Option<MonitorConfig>,
+     ) -> Result<Self> {
++        Self::restore_ram_snapshot_with_config(snap, |cfg| {
++            if let Some(n) = net {
++                cfg.net = n;
++            }
++            if let Some(m) = monitor {
++                cfg.monitor = m;
++            }
++        })
++    }
++
++    /// Restore a live Linux VM from a [`RamSnapshot`] with full [`VmConfig`] customization.
++    pub fn restore_ram_snapshot_with_config(
++        snap: &RamSnapshot,
++        customize: impl FnOnce(&mut VmConfig),
++    ) -> Result<Self> {
+         let mut cfg = snap.base_config.clone();
+-        if let Some(n) = net {
+-            cfg.net = n;
+-        }
+-        if let Some(m) = monitor {
+-            cfg.monitor = m;
+-        }
++        customize(&mut cfg);
+         Self::boot_internal(cfg, Some(snap), None)
+     }
+ 
+@@ -2834,6 +2884,7 @@
+         let mut boot_config = cfg.clone();
+         boot_config.data_disk_snapshot_state = None;
+         boot_config.workspace_snapshots.clear();
++        boot_config.net_device = None;
+ 
+         let engine = shared_engine()?;
+ 
+@@ -3144,7 +3195,11 @@
+         let mitm_ca_pem = mitm_ca.as_ref().map(|ca| ca.ca_cert_pem().to_string());
+ 
+         // Construct NetStack (with pre-bound PortForward listeners) BEFORE Landlock takes effect.
+-        if let Some(att) = cfg.switch.clone() {
++        if let Some(factory) = cfg.net_device.clone() {
++            let raise_irq = state.irq_callback(IRQ_NET_BIT);
++            let dev = factory.build(raise_irq);
++            *state.net.lock().unwrap() = Some(dev);
++        } else if let Some(att) = cfg.switch.clone() {
+             let raise_irq = state.irq_callback(IRQ_NET_BIT);
+             let port = att.switch.add_port(
+                 att.node_name.clone(),
+--- /home/conao/ghq/github.com/NJannasch/unkernel-rs/src/lib.rs	2026-12-10 23:37:01.195766682 +0900
++++ /home/conao/ghq/github.com/conao3/rust-wirebench/crates/wirebench-unkernel/src/lib.rs	2026-12-10 23:40:56.126099961 +0900
+@@ -28,7 +28,9 @@
+ };
+ pub use disk::DiskSnapshot;
+ pub use fs9p::{WorkspaceDiff, WorkspaceSnapshot};
+-pub use host::{BootTimings, MountSpec, RamSnapshot, Vm, VmConfig, VmPool, VmSnapshot};
++pub use host::{
++    BootTimings, MountSpec, NetDeviceFactory, RamSnapshot, Vm, VmConfig, VmPool, VmSnapshot,
++};
+ pub use jit::JitStats;
+ pub use kwtty::{ExecOptions, ExecResult};
+ pub use mcp::{run_mcp_stdio, run_mcp_with_io};

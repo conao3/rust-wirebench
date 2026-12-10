@@ -1,0 +1,19 @@
+[package]
+name = "wirebench"
+description = "Test unmodified Rust network binaries across real Linux 7.x micro-VMs with programmable L2 fault injection inside cargo test (no sudo, no Docker)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+keywords = ["testing", "networking", "chaos", "linux", "unkernel"]
+categories = ["development-tools::testing", "network-programming", "virtualization"]
+
+[dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.10"
+tempfile = "3"
+unkernel-rs = { package = "wirebench-unkernel", version = "0.1.0", path = "../wirebench-unkernel" }

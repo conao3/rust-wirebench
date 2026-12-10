@@ -1,0 +1,509 @@
+//! Streaming background guest process control over `unkernel`'s `kwtty` binary protocol (vsock port 1022).
+//!
+//! Enables spawning unmodified Linux binaries inside a node and asserting on live stdout/stderr
+//! output with sub-millisecond wakeup (`wait_for_stdout` / `wait_for_stderr`), without polling
+//! guest files or sleeping arbitrary intervals.
+
+use std::collections::BTreeMap;
+use std::io;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use anyhow::{Result, anyhow, bail};
+use unkernel_rs::{Vm, VsockStream};
+
+const TTY_PORT: u32 = 1022;
+const TTY_VERSION: u16 = 1;
+const TTY_MAX_PAYLOAD: usize = 65535;
+const OPENED_SIZE: usize = 14;
+
+const FRAME_OPEN: u8 = 1;
+const FRAME_DATA: u8 = 2;
+const FRAME_EXIT: u8 = 4;
+const FRAME_ERROR: u8 = 5;
+const FRAME_SIGNAL: u8 = 6;
+const FRAME_STDIN_EOF: u8 = 7;
+const FRAME_STDERR: u8 = 8;
+
+/// Process exit outcome returned by [`GuestProcess::wait`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExitStatus {
+    pub exit_code: Option<i32>,
+    pub signal: Option<i32>,
+}
+
+impl ExitStatus {
+    pub fn success(&self) -> bool {
+        self.exit_code == Some(0) && self.signal.is_none()
+    }
+}
+
+/// Configuration for spawning a streaming process inside a node.
+#[derive(Debug, Clone)]
+pub struct SpawnOptions {
+    pub program: String,
+    pub args: Vec<String>,
+    pub cwd: Option<String>,
+    pub user: Option<String>,
+    pub env: BTreeMap<String, String>,
+}
+
+impl SpawnOptions {
+    pub fn new(
+        program: impl Into<String>,
+        args: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        Self {
+            program: program.into(),
+            args: args.into_iter().map(Into::into).collect(),
+            cwd: None,
+            user: Some("root".to_string()),
+            env: BTreeMap::new(),
+        }
+    }
+
+    pub fn shell(cmd: impl Into<String>) -> Self {
+        Self::new("sh", ["-c", &cmd.into()])
+    }
+}
+
+struct ProcessState {
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    exited: bool,
+    status: Option<ExitStatus>,
+    error: Option<String>,
+}
+
+/// Handle to a running background process inside a guest Linux node.
+///
+/// Automatically kills the guest process on drop if it is still running.
+pub struct GuestProcess {
+    pid: u32,
+    node_name: String,
+    program: String,
+    stream: VsockStream,
+    shared: Arc<(Mutex<ProcessState>, Condvar)>,
+    reader: Option<JoinHandle<()>>,
+}
+
+impl GuestProcess {
+    pub(crate) fn spawn(
+        vm: &Vm,
+        node_name: impl Into<String>,
+        opts: &SpawnOptions,
+    ) -> Result<Self> {
+        let node_name = node_name.into();
+        if opts.program.is_empty() {
+            bail!("spawn requires a non-empty program name");
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let stream = vm
+            .vsock_connect(TTY_PORT, Duration::from_secs(10))
+            .map_err(|e| anyhow!("[{node_name}] kwtty vsock connect failed: {e}"))?;
+
+        let open_payload = encode_open_payload(
+            &opts.program,
+            &opts.args,
+            opts.cwd.as_deref(),
+            opts.user.as_deref(),
+            &opts.env,
+        )?;
+        let open_frame = encode_frame(FRAME_OPEN, 0, &open_payload)?;
+        stream
+            .write_all_deadline(&open_frame, Some(deadline))
+            .map_err(|e| anyhow!("[{node_name}] kwtty write OPEN failed: {e}"))?;
+
+        let pid = read_opened(&stream, Some(deadline))?;
+        // Close stdin immediately for non-interactive background services/clients
+        let eof = encode_frame(FRAME_STDIN_EOF, 0, &[])?;
+        let _ = stream.write_all_deadline(&eof, Some(deadline));
+
+        let shared = Arc::new((
+            Mutex::new(ProcessState {
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                exited: false,
+                status: None,
+                error: None,
+            }),
+            Condvar::new(),
+        ));
+
+        let reader_stream = stream.clone();
+        let reader_shared = Arc::clone(&shared);
+        let reader_name = format!("wirebench-proc-{node_name}-{pid}");
+        let reader = std::thread::Builder::new()
+            .name(reader_name)
+            .spawn(move || {
+                loop {
+                    match read_frame(
+                        &reader_stream,
+                        Some(Instant::now() + Duration::from_millis(250)),
+                    ) {
+                        Ok((ftype, flags, payload)) => {
+                            let (lock, cv) = &*reader_shared;
+                            let mut st = lock.lock().unwrap();
+                            match ftype {
+                                FRAME_DATA => {
+                                    st.stdout.extend_from_slice(&payload);
+                                    cv.notify_all();
+                                }
+                                FRAME_STDERR => {
+                                    st.stderr.extend_from_slice(&payload);
+                                    cv.notify_all();
+                                }
+                                FRAME_EXIT => {
+                                    let status = if payload.len() >= 2 {
+                                        match payload[0] {
+                                            0 => ExitStatus {
+                                                exit_code: Some(payload[1] as i32),
+                                                signal: None,
+                                            },
+                                            1 => ExitStatus {
+                                                exit_code: None,
+                                                signal: Some(payload[1] as i32),
+                                            },
+                                            _ => ExitStatus {
+                                                exit_code: None,
+                                                signal: None,
+                                            },
+                                        }
+                                    } else {
+                                        ExitStatus {
+                                            exit_code: None,
+                                            signal: None,
+                                        }
+                                    };
+                                    st.exited = true;
+                                    st.status = Some(status);
+                                    cv.notify_all();
+                                    break;
+                                }
+                                FRAME_ERROR => {
+                                    st.exited = true;
+                                    st.error = Some(String::from_utf8_lossy(&payload).into_owned());
+                                    cv.notify_all();
+                                    break;
+                                }
+                                _ => {
+                                    if (flags & 1) != 0 {
+                                        st.exited = true;
+                                        st.error =
+                                            Some(format!("kwtty unknown critical frame {ftype}"));
+                                        cv.notify_all();
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::TimedOut => {
+                            let (lock, _) = &*reader_shared;
+                            if lock.lock().unwrap().exited {
+                                break;
+                            }
+                            continue;
+                        }
+                        Err(_) => {
+                            let (lock, cv) = &*reader_shared;
+                            let mut st = lock.lock().unwrap();
+                            st.exited = true;
+                            cv.notify_all();
+                            break;
+                        }
+                    }
+                }
+            })?;
+
+        Ok(Self {
+            pid,
+            node_name,
+            program: opts.program.clone(),
+            stream,
+            shared,
+            reader: Some(reader),
+        })
+    }
+
+    /// Guest Linux PID of the spawned process.
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    /// Snapshot of all captured stdout text so far.
+    pub fn stdout(&self) -> String {
+        let (lock, _) = &*self.shared;
+        let st = lock.lock().unwrap();
+        String::from_utf8_lossy(&st.stdout).into_owned()
+    }
+
+    /// Snapshot of all captured stderr text so far.
+    pub fn stderr(&self) -> String {
+        let (lock, _) = &*self.shared;
+        let st = lock.lock().unwrap();
+        String::from_utf8_lossy(&st.stderr).into_owned()
+    }
+
+    /// Returns `true` if the guest process has not yet exited.
+    pub fn is_running(&self) -> bool {
+        let (lock, _) = &*self.shared;
+        !lock.lock().unwrap().exited
+    }
+
+    /// Wait until `needle` appears in stdout (returns the full stdout snapshot once matched).
+    pub fn wait_for_stdout(&self, needle: &str, timeout: Duration) -> Result<String> {
+        self.wait_for_stdout_match(|s| s.contains(needle), needle, timeout)
+    }
+
+    /// Wait until `needle` appears in stderr (returns the full stderr snapshot once matched).
+    pub fn wait_for_stderr(&self, needle: &str, timeout: Duration) -> Result<String> {
+        let deadline = Instant::now() + timeout;
+        let (lock, cv) = &*self.shared;
+        let mut st = lock.lock().unwrap();
+        loop {
+            let text = String::from_utf8_lossy(&st.stderr);
+            if text.contains(needle) {
+                return Ok(text.into_owned());
+            }
+            if st.exited {
+                bail!(
+                    "[{}:{}] process exited ({:?}) before stderr matched {:?}\nstdout:\n{}\nstderr:\n{}",
+                    self.node_name,
+                    self.program,
+                    st.status,
+                    needle,
+                    String::from_utf8_lossy(&st.stdout),
+                    text,
+                );
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                bail!(
+                    "[{}:{}] timed out after {:?} waiting for stderr {:?}\nstdout:\n{}\nstderr:\n{}",
+                    self.node_name,
+                    self.program,
+                    timeout,
+                    needle,
+                    String::from_utf8_lossy(&st.stdout),
+                    text,
+                );
+            }
+            let (next, _) = cv.wait_timeout(st, deadline - now).unwrap();
+            st = next;
+        }
+    }
+
+    /// Wait until `predicate(&stdout_text)` returns `true`.
+    pub fn wait_for_stdout_match(
+        &self,
+        mut predicate: impl FnMut(&str) -> bool,
+        description: &str,
+        timeout: Duration,
+    ) -> Result<String> {
+        let deadline = Instant::now() + timeout;
+        let (lock, cv) = &*self.shared;
+        let mut st = lock.lock().unwrap();
+        loop {
+            let text = String::from_utf8_lossy(&st.stdout);
+            if predicate(&text) {
+                return Ok(text.into_owned());
+            }
+            if st.exited {
+                bail!(
+                    "[{}:{}] process exited ({:?}) before stdout matched {:?}\nstdout:\n{}\nstderr:\n{}",
+                    self.node_name,
+                    self.program,
+                    st.status,
+                    description,
+                    text,
+                    String::from_utf8_lossy(&st.stderr),
+                );
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                bail!(
+                    "[{}:{}] timed out after {:?} waiting for stdout {:?}\nstdout:\n{}\nstderr:\n{}",
+                    self.node_name,
+                    self.program,
+                    timeout,
+                    description,
+                    text,
+                    String::from_utf8_lossy(&st.stderr),
+                );
+            }
+            let (next, _) = cv.wait_timeout(st, deadline - now).unwrap();
+            st = next;
+        }
+    }
+
+    /// Send a POSIX signal name (e.g., `"TERM"`, `"INT"`, `"KILL"`) to the guest process.
+    pub fn send_signal(&self, sig: &str) -> Result<()> {
+        let frame = encode_frame(FRAME_SIGNAL, 1, sig.as_bytes())?;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        self.stream
+            .write_all_deadline(&frame, Some(deadline))
+            .map_err(|e| {
+                anyhow!(
+                    "[{}:{}] send signal {sig} failed: {e}",
+                    self.node_name,
+                    self.program
+                )
+            })?;
+        Ok(())
+    }
+
+    /// Send `SIGKILL` to the guest process.
+    pub fn kill(&self) {
+        let _ = self.send_signal("KILL");
+    }
+
+    /// Wait for the process to exit within `timeout`.
+    pub fn wait(&self, timeout: Duration) -> Result<ExitStatus> {
+        let deadline = Instant::now() + timeout;
+        let (lock, cv) = &*self.shared;
+        let mut st = lock.lock().unwrap();
+        while !st.exited {
+            let now = Instant::now();
+            if now >= deadline {
+                bail!(
+                    "[{}:{}] timed out after {:?} waiting for process exit",
+                    self.node_name,
+                    self.program,
+                    timeout
+                );
+            }
+            let (next, _) = cv.wait_timeout(st, deadline - now).unwrap();
+            st = next;
+        }
+        if let Some(err) = &st.error {
+            bail!("[{}:{}] kwtty error: {err}", self.node_name, self.program);
+        }
+        Ok(st.status.unwrap_or(ExitStatus {
+            exit_code: None,
+            signal: None,
+        }))
+    }
+}
+
+impl Drop for GuestProcess {
+    fn drop(&mut self) {
+        if self.is_running() {
+            self.kill();
+            let _ = self.wait(Duration::from_millis(500));
+        }
+        self.stream.reset();
+        {
+            let (lock, cv) = &*self.shared;
+            let mut st = lock.lock().unwrap();
+            st.exited = true;
+            cv.notify_all();
+        }
+        if let Some(h) = self.reader.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn encode_frame(ftype: u8, flags: u8, payload: &[u8]) -> Result<Vec<u8>> {
+    if payload.len() > TTY_MAX_PAYLOAD {
+        bail!(
+            "kwtty frame payload {} exceeds {}",
+            payload.len(),
+            TTY_MAX_PAYLOAD
+        );
+    }
+    let mut out = Vec::with_capacity(4 + payload.len());
+    out.push(ftype);
+    out.push(flags);
+    out.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+    out.extend_from_slice(payload);
+    Ok(out)
+}
+
+fn push_opt(buf: &mut Vec<u8>, tag: u8, value: &[u8]) -> Result<()> {
+    if value.len() > TTY_MAX_PAYLOAD {
+        bail!("kwtty option {tag} too large");
+    }
+    buf.push(tag);
+    buf.extend_from_slice(&(value.len() as u16).to_le_bytes());
+    buf.extend_from_slice(value);
+    Ok(())
+}
+
+fn encode_open_payload(
+    program: &str,
+    args: &[String],
+    cwd: Option<&str>,
+    user: Option<&str>,
+    env: &BTreeMap<String, String>,
+) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(128);
+    out.extend_from_slice(&TTY_VERSION.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes()); // rows
+    out.extend_from_slice(&0u16.to_le_bytes()); // cols
+    out.extend_from_slice(&0u16.to_le_bytes()); // xpixel
+    out.extend_from_slice(&0u16.to_le_bytes()); // ypixel
+
+    for (k, v) in env {
+        let kv = format!("{k}={v}");
+        push_opt(&mut out, 2, kv.as_bytes())?;
+    }
+    push_opt(&mut out, 131, program.as_bytes())?;
+    for a in args {
+        push_opt(&mut out, 131, a.as_bytes())?;
+    }
+    if let Some(dir) = cwd {
+        push_opt(&mut out, 132, dir.as_bytes())?;
+    }
+    // Enable separated stdout/stderr pipes
+    push_opt(&mut out, 133, &[])?;
+
+    let u = user.unwrap_or("");
+    let user_tag = if u.is_empty() || u == "root" || u == "0" {
+        7
+    } else {
+        7 | 128
+    };
+    push_opt(&mut out, user_tag, u.as_bytes())?;
+    Ok(out)
+}
+
+fn read_frame(stream: &VsockStream, deadline: Option<Instant>) -> io::Result<(u8, u8, Vec<u8>)> {
+    let mut hdr = [0u8; 4];
+    stream.read_exact_deadline(&mut hdr, deadline)?;
+    let len = u16::from_le_bytes([hdr[2], hdr[3]]) as usize;
+    let mut payload = vec![0u8; len];
+    if len > 0 {
+        stream.read_exact_deadline(&mut payload, deadline)?;
+    }
+    Ok((hdr[0], hdr[1], payload))
+}
+
+fn read_opened(stream: &VsockStream, deadline: Option<Instant>) -> Result<u32> {
+    loop {
+        let (ftype, flags, payload) = read_frame(stream, deadline)
+            .map_err(|e| anyhow!("kwtty failed reading OPENED: {e}"))?;
+        match ftype {
+            FRAME_OPEN => {
+                if payload.len() < OPENED_SIZE {
+                    bail!("kwtty short OPENED frame ({} bytes)", payload.len());
+                }
+                let ver = u16::from_le_bytes([payload[0], payload[1]]);
+                if ver != TTY_VERSION {
+                    bail!("kwtty unsupported version {ver}");
+                }
+                let pid = u32::from_le_bytes([payload[6], payload[7], payload[8], payload[9]]);
+                return Ok(pid);
+            }
+            FRAME_ERROR => {
+                bail!("kwtty error: {}", String::from_utf8_lossy(&payload));
+            }
+            _ => {
+                if ftype == FRAME_DATA || ftype == FRAME_EXIT || (flags & 1) != 0 {
+                    bail!("kwtty unexpected frame {ftype} before OPENED");
+                }
+            }
+        }
+    }
+}

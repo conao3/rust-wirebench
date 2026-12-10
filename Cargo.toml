@@ -1,0 +1,18 @@
+[workspace]
+members = [
+    "crates/wirebench-unkernel",
+    "crates/wirebench",
+    "crates/cargo-wirebench",
+]
+exclude = [
+    "examples/reconnecting-app",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+authors = ["Naoya Yamashita <conao3@gmail.com>"]
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/conao3/rust-wirebench"

@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check-and-test:
+    name: Test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+          targets: aarch64-unknown-linux-musl
+      - name: Check formatting
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo fmt -p wirebench -p cargo-wirebench -- --check
+      - name: Clippy
+        run: cargo clippy -p wirebench -p cargo-wirebench --all-targets -- -D warnings
+      - name: Unit tests
+        run: cargo test --locked -p wirebench -p cargo-wirebench --lib
+      - name: E2E Linux 7.x network lab tests
+        run: cargo test --locked --release -p wirebench --test e2e_network_lab -- --test-threads=1
+      - name: CLI doctor check
+        run: cargo run --locked --release --bin cargo-wirebench -- doctor

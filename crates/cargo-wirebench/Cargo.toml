@@ -1,0 +1,30 @@
+[package]
+name = "cargo-wirebench"
+description = "Cargo subcommand and test lab utilities for wirebench (real Linux 7.x network fault-injection lab inside cargo test)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+keywords = ["cargo", "testing", "networking", "chaos", "unkernel"]
+categories = ["development-tools::cargo-plugins", "development-tools::testing", "network-programming"]
+
+[[bin]]
+name = "cargo-wirebench"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4.5", features = ["derive"] }
+unkernel-rs = { package = "wirebench-unkernel", version = "0.1.0", path = "../wirebench-unkernel" }
+wirebench = { version = "0.1.0", path = "../wirebench" }
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-v{ version }-{ target }{ archive-suffix }"
+bin-dir = "{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-fmt = "zip"

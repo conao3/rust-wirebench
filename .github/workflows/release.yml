@@ -1,0 +1,262 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version_bump:
+        description: Version bump type
+        required: true
+        type: choice
+        options:
+          - patch
+          - minor
+          - major
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+
+env:
+  CRATE: cargo-wirebench
+  CRATES: wirebench-unkernel wirebench cargo-wirebench
+  VERSION_FILES: Cargo.toml Cargo.lock crates/wirebench/Cargo.toml crates/cargo-wirebench/Cargo.toml
+  DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+  CARGO_TERM_COLOR: always
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  check:
+    name: Bump version
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Require the default branch
+        run: |
+          if [[ "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]]; then
+            echo "::error::Dispatch the release workflow from $DEFAULT_BRANCH."
+            exit 1
+          fi
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Choose version
+        id: version
+        env:
+          BUMP: ${{ inputs.version_bump }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          current=$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == env.CRATE) | .version')
+          IFS=. read -r major minor patch <<< "$current"
+          case "$BUMP" in
+            major) version="$((major + 1)).0.0" ;;
+            minor) version="$major.$((minor + 1)).0" ;;
+            patch) version="$major.$minor.$((patch + 1))" ;;
+          esac
+          existing=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/v$version" --jq "[.[] | select(.ref == \"refs/tags/v$version\")] | length")
+          if [[ "$existing" != 0 ]]; then
+            echo "::error::Tag v$version already exists."
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Commit version bump
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          sed -i "0,/^version = \".*\"/s//version = \"$VERSION\"/" Cargo.toml
+          sed -i "s/package = \"wirebench-unkernel\", version = \"[^\"]*\"/package = \"wirebench-unkernel\", version = \"$VERSION\"/" crates/wirebench/Cargo.toml crates/cargo-wirebench/Cargo.toml
+          sed -i "s/wirebench = { version = \"[^\"]*\"/wirebench = { version = \"$VERSION\"/" crates/cargo-wirebench/Cargo.toml
+          cargo update --workspace
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          read -ra files <<< "$VERSION_FILES"
+          git commit -m "Bump version to $VERSION" -- "${files[@]}"
+      - name: Verify crates
+        run: cargo publish --workspace --locked --dry-run
+      - name: Bundle the version commit
+        run: git bundle create "$RUNNER_TEMP/release.bundle" "$GITHUB_SHA..HEAD"
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: release-bundle
+          path: ${{ runner.temp }}/release.bundle
+          retention-days: 1
+
+  tag:
+    name: Push commit and tag
+    needs: [check]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: release-bundle
+          path: ${{ runner.temp }}
+      - name: Push commit and tag
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          git fetch "$RUNNER_TEMP/release.bundle" HEAD
+          commit=$(git rev-parse FETCH_HEAD)
+          if [[ "$(git rev-parse "$commit^")" != "$GITHUB_SHA" ]]; then
+            echo "::error::The version commit is not a child of $GITHUB_SHA."
+            exit 1
+          fi
+          read -ra allowed <<< "$VERSION_FILES"
+          while read -r file; do
+            if [[ " ${allowed[*]} " != *" $file "* ]]; then
+              echo "::error::The version commit changes $file."
+              exit 1
+            fi
+          done < <(git diff --name-only "$GITHUB_SHA" "$commit")
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "v$VERSION" -m "wirebench v$VERSION" "$commit"
+          git push --atomic origin "$commit:refs/heads/$DEFAULT_BRANCH" "refs/tags/v$VERSION"
+
+  publish:
+    name: Publish to crates.io
+    needs: [check, tag]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: v${{ needs.check.outputs.version }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: rust-lang/crates-io-auth-action@v1.0.6
+        id: auth
+      - name: Publish crates
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          for crate in $CRATES; do
+            if curl -sf -A "wirebench-release/1" "https://crates.io/api/v1/crates/$crate/$VERSION" > /dev/null; then
+              echo "$crate $VERSION is already published"
+              continue
+            fi
+            cargo publish -p "$crate" --locked
+            for _ in $(seq 1 30); do
+              if curl -sf -A "wirebench-release/1" "https://crates.io/api/v1/crates/$crate/$VERSION" > /dev/null; then
+                break
+              fi
+              sleep 2
+            done
+            sleep 10
+          done
+
+  build-binaries:
+    name: Build ${{ matrix.target }}
+    needs: [check, tag]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            ext: ""
+            pkg_fmt: tgz
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            ext: ""
+            pkg_fmt: tgz
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            ext: ""
+            pkg_fmt: tgz
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            ext: ".exe"
+            pkg_fmt: zip
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: v${{ needs.check.outputs.version }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Build release binary
+        run: cargo build --locked --release --target ${{ matrix.target }} --bin cargo-wirebench
+      - name: Package archive (tgz)
+        if: matrix.pkg_fmt == 'tgz'
+        shell: bash
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          mkdir -p dist
+          NAME="cargo-wirebench-v${VERSION}-${{ matrix.target }}.tgz"
+          tar -C "target/${{ matrix.target }}/release" -czf "dist/${NAME}" "cargo-wirebench${{ matrix.ext }}"
+          (
+            cd dist
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum "$NAME" > "${NAME}.sha256"
+            else
+              shasum -a 256 "$NAME" > "${NAME}.sha256"
+            fi
+          )
+      - name: Package archive (zip)
+        if: matrix.pkg_fmt == 'zip'
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $archive = "dist/cargo-wirebench-v${env:VERSION}-${{ matrix.target }}.zip"
+          Compress-Archive -Path "target/${{ matrix.target }}/release/cargo-wirebench${{ matrix.ext }}" -DestinationPath $archive -Force
+          $hash = (Get-FileHash -Algorithm SHA256 $archive).Hash.ToLower()
+          "$hash  $(Split-Path -Leaf $archive)" | Out-File -Encoding ascii "$archive.sha256"
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: cargo-wirebench-${{ matrix.target }}
+          path: dist/*
+
+  github-release:
+    name: Create GitHub Release
+    needs: [check, publish, build-binaries]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          pattern: cargo-wirebench-*
+          path: artifacts
+          merge-multiple: true
+      - name: Combine checksums
+        run: |
+          cat artifacts/*.sha256 | sort > artifacts/SHA256SUMS.txt
+          rm -f artifacts/*.sha256
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          gh release create "v$VERSION" artifacts/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --verify-tag \
+            --title "wirebench v$VERSION" \
+            --generate-notes

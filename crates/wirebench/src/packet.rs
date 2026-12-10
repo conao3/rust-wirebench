@@ -1,0 +1,440 @@
+//! Zero-dependency Ethernet / ARP / IPv4 / TCP / UDP / ICMP parsing, ICMP PMTUD synthesis,
+//! MAC translation helpers, and Wireshark-compatible PCAPng capture.
+
+use std::fs::File;
+use std::io::Write;
+use std::net::Ipv4Addr;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const ETH_HDR_LEN: usize = 14;
+pub const ETH_IP: u16 = 0x0800;
+pub const ETH_ARP: u16 = 0x0806;
+pub const ETH_IPV6: u16 = 0x86dd;
+
+pub const PROTO_ICMP: u8 = 1;
+pub const PROTO_TCP: u8 = 6;
+pub const PROTO_UDP: u8 = 17;
+
+pub const TCP_FIN: u8 = 0x01;
+pub const TCP_SYN: u8 = 0x02;
+pub const TCP_RST: u8 = 0x04;
+pub const TCP_PSH: u8 = 0x08;
+pub const TCP_ACK: u8 = 0x10;
+
+/// Parsed IPv4 + L4 header summary for packet inspection callbacks (`on_packet`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ipv4Summary {
+    pub src_ip: Ipv4Addr,
+    pub dst_ip: Ipv4Addr,
+    pub protocol: u8,
+    pub ttl: u8,
+    pub total_len: u16,
+    pub ihl_bytes: usize,
+    pub dont_fragment: bool,
+    pub src_port: Option<u16>,
+    pub dst_port: Option<u16>,
+    pub tcp_flags: Option<u8>,
+}
+
+impl Ipv4Summary {
+    pub fn is_tcp(&self) -> bool {
+        self.protocol == PROTO_TCP
+    }
+
+    pub fn is_udp(&self) -> bool {
+        self.protocol == PROTO_UDP
+    }
+
+    pub fn is_icmp(&self) -> bool {
+        self.protocol == PROTO_ICMP
+    }
+
+    pub fn is_tcp_syn(&self) -> bool {
+        self.tcp_flags.is_some_and(|f| (f & TCP_SYN) != 0)
+    }
+
+    pub fn is_tcp_ack(&self) -> bool {
+        self.tcp_flags.is_some_and(|f| (f & TCP_ACK) != 0)
+    }
+
+    pub fn is_tcp_fin(&self) -> bool {
+        self.tcp_flags.is_some_and(|f| (f & TCP_FIN) != 0)
+    }
+
+    pub fn is_tcp_rst(&self) -> bool {
+        self.tcp_flags.is_some_and(|f| (f & TCP_RST) != 0)
+    }
+}
+
+/// Parsed IPv4-over-Ethernet ARP packet summary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArpSummary {
+    pub opcode: u16,
+    pub sender_mac: [u8; 6],
+    pub sender_ip: Ipv4Addr,
+    pub target_mac: [u8; 6],
+    pub target_ip: Ipv4Addr,
+}
+
+/// Extract Ethernet header fields `(dst_mac, src_mac, ethertype)`.
+pub fn parse_ethernet(frame: &[u8]) -> Option<([u8; 6], [u8; 6], u16)> {
+    if frame.len() < ETH_HDR_LEN {
+        return None;
+    }
+    let mut dst = [0u8; 6];
+    let mut src = [0u8; 6];
+    dst.copy_from_slice(&frame[0..6]);
+    src.copy_from_slice(&frame[6..12]);
+    let ethertype = u16::from_be_bytes([frame[12], frame[13]]);
+    Some((dst, src, ethertype))
+}
+
+/// Parse IPv4 (and TCP/UDP ports + TCP flags) from an Ethernet frame.
+pub fn parse_ipv4(frame: &[u8]) -> Option<Ipv4Summary> {
+    let (_, _, ethertype) = parse_ethernet(frame)?;
+    if ethertype != ETH_IP || frame.len() < ETH_HDR_LEN + 20 {
+        return None;
+    }
+    let ip = &frame[ETH_HDR_LEN..];
+    if (ip[0] >> 4) != 4 {
+        return None;
+    }
+    let ihl_bytes = ((ip[0] & 0x0f) as usize) * 4;
+    if ihl_bytes < 20 || ip.len() < ihl_bytes {
+        return None;
+    }
+    let total_len = u16::from_be_bytes([ip[2], ip[3]]);
+    let flags_frag = u16::from_be_bytes([ip[6], ip[7]]);
+    let dont_fragment = (flags_frag & 0x4000) != 0;
+    let ttl = ip[8];
+    let protocol = ip[9];
+    let src_ip = Ipv4Addr::new(ip[12], ip[13], ip[14], ip[15]);
+    let dst_ip = Ipv4Addr::new(ip[16], ip[17], ip[18], ip[19]);
+
+    let l4 = &ip[ihl_bytes..];
+    let (src_port, dst_port, tcp_flags) = match protocol {
+        PROTO_TCP if l4.len() >= 14 => (
+            Some(u16::from_be_bytes([l4[0], l4[1]])),
+            Some(u16::from_be_bytes([l4[2], l4[3]])),
+            Some(l4[13]),
+        ),
+        PROTO_UDP if l4.len() >= 4 => (
+            Some(u16::from_be_bytes([l4[0], l4[1]])),
+            Some(u16::from_be_bytes([l4[2], l4[3]])),
+            None,
+        ),
+        _ => (None, None, None),
+    };
+
+    Some(Ipv4Summary {
+        src_ip,
+        dst_ip,
+        protocol,
+        ttl,
+        total_len,
+        ihl_bytes,
+        dont_fragment,
+        src_port,
+        dst_port,
+        tcp_flags,
+    })
+}
+
+/// Parse an ARP-over-Ethernet packet.
+pub fn parse_arp(frame: &[u8]) -> Option<ArpSummary> {
+    let (_, _, ethertype) = parse_ethernet(frame)?;
+    if ethertype != ETH_ARP || frame.len() < ETH_HDR_LEN + 28 {
+        return None;
+    }
+    let arp = &frame[ETH_HDR_LEN..];
+    let htype = u16::from_be_bytes([arp[0], arp[1]]);
+    let ptype = u16::from_be_bytes([arp[2], arp[3]]);
+    if htype != 1 || ptype != ETH_IP || arp[4] != 6 || arp[5] != 4 {
+        return None;
+    }
+    let opcode = u16::from_be_bytes([arp[6], arp[7]]);
+    let mut sender_mac = [0u8; 6];
+    let mut target_mac = [0u8; 6];
+    sender_mac.copy_from_slice(&arp[8..14]);
+    let sender_ip = Ipv4Addr::new(arp[14], arp[15], arp[16], arp[17]);
+    target_mac.copy_from_slice(&arp[18..24]);
+    let target_ip = Ipv4Addr::new(arp[24], arp[25], arp[26], arp[27]);
+    Some(ArpSummary {
+        opcode,
+        sender_mac,
+        sender_ip,
+        target_mac,
+        target_ip,
+    })
+}
+
+/// Compute RFC 1071 16-bit Internet checksum.
+pub fn internet_checksum(data: &[u8]) -> u16 {
+    let mut sum: u32 = 0;
+    let (chunks, remainder) = data.as_chunks::<2>();
+    for chunk in chunks {
+        sum += u16::from_be_bytes(*chunk) as u32;
+    }
+    if let Some(&last) = remainder.first() {
+        sum += (last as u32) << 8;
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+/// Synthesize an RFC 1191 ICMPv4 Type 3 Code 4 ("Fragmentation Needed and DF Set") frame
+/// directed back to the sender of `orig_frame`, allowing real Linux Path MTU Discovery (PMTUD).
+pub fn build_icmp_frag_needed(
+    orig_frame: &[u8],
+    responder_mac: [u8; 6],
+    responder_ip: Ipv4Addr,
+    next_hop_mtu: u16,
+) -> Option<Vec<u8>> {
+    let (_, orig_src_mac, ethertype) = parse_ethernet(orig_frame)?;
+    if ethertype != ETH_IP || orig_frame.len() < ETH_HDR_LEN + 20 {
+        return None;
+    }
+    let orig_ip = &orig_frame[ETH_HDR_LEN..];
+    if (orig_ip[0] >> 4) != 4 {
+        return None;
+    }
+    let ihl = ((orig_ip[0] & 0x0f) as usize) * 4;
+    if ihl < 20 || orig_ip.len() < ihl {
+        return None;
+    }
+    // Quote original IP header + up to 8 bytes of L4 payload (RFC 792)
+    let quote_len = orig_ip.len().min(ihl + 8);
+    let icmp_len = 8 + quote_len;
+    let ip_total_len = (20 + icmp_len) as u16;
+
+    let mut out = Vec::with_capacity(ETH_HDR_LEN + ip_total_len as usize);
+    // Ethernet header
+    out.extend_from_slice(&orig_src_mac);
+    out.extend_from_slice(&responder_mac);
+    out.extend_from_slice(&ETH_IP.to_be_bytes());
+
+    // IPv4 header
+    let ip_start = out.len();
+    out.push(0x45); // v4, IHL=5
+    out.push(0x00); // DSCP/ECN
+    out.extend_from_slice(&ip_total_len.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes()); // Identification
+    out.extend_from_slice(&0u16.to_be_bytes()); // Flags/Frag
+    out.push(64); // TTL
+    out.push(PROTO_ICMP);
+    out.extend_from_slice(&0u16.to_be_bytes()); // Checksum placeholder
+    out.extend_from_slice(&responder_ip.octets());
+    out.extend_from_slice(&orig_ip[12..16]); // dst = original src
+
+    let ip_cksum = internet_checksum(&out[ip_start..ip_start + 20]);
+    out[ip_start + 10..ip_start + 12].copy_from_slice(&ip_cksum.to_be_bytes());
+
+    // ICMP Type 3 (Destination Unreachable), Code 4 (Fragmentation Needed)
+    let icmp_start = out.len();
+    out.push(3);
+    out.push(4);
+    out.extend_from_slice(&0u16.to_be_bytes()); // Checksum placeholder
+    out.extend_from_slice(&0u16.to_be_bytes()); // Unused
+    out.extend_from_slice(&next_hop_mtu.to_be_bytes()); // Next-Hop MTU
+    out.extend_from_slice(&orig_ip[..quote_len]);
+
+    let icmp_cksum = internet_checksum(&out[icmp_start..]);
+    out[icmp_start + 2..icmp_start + 4].copy_from_slice(&icmp_cksum.to_be_bytes());
+    Some(out)
+}
+
+/// Rewrite source/ARP sender MAC from `from_mac` to `to_mac` on TX frames if the guest's
+/// `eth0` kept a snapshot MAC different from its logical node MAC.
+pub fn rewrite_tx_mac(frame: &[u8], from_mac: [u8; 6], to_mac: [u8; 6]) -> Vec<u8> {
+    let mut out = frame.to_vec();
+    if from_mac == to_mac || out.len() < ETH_HDR_LEN {
+        return out;
+    }
+    if out[6..12] == from_mac {
+        out[6..12].copy_from_slice(&to_mac);
+    }
+    let ethertype = u16::from_be_bytes([out[12], out[13]]);
+    if ethertype == ETH_ARP
+        && out.len() >= ETH_HDR_LEN + 28
+        && out[ETH_HDR_LEN + 8..ETH_HDR_LEN + 14] == from_mac
+    {
+        out[ETH_HDR_LEN + 8..ETH_HDR_LEN + 14].copy_from_slice(&to_mac);
+    }
+    out
+}
+
+/// Rewrite destination/ARP target MAC from `from_mac` to `to_mac` on RX frames when the guest's
+/// `eth0` kept a snapshot MAC different from its logical node MAC.
+pub fn rewrite_rx_mac(frame: &[u8], from_mac: [u8; 6], to_mac: [u8; 6]) -> Vec<u8> {
+    let mut out = frame.to_vec();
+    if from_mac == to_mac || out.len() < ETH_HDR_LEN {
+        return out;
+    }
+    if out[0..6] == from_mac {
+        out[0..6].copy_from_slice(&to_mac);
+    }
+    let ethertype = u16::from_be_bytes([out[12], out[13]]);
+    if ethertype == ETH_ARP
+        && out.len() >= ETH_HDR_LEN + 28
+        && out[ETH_HDR_LEN + 18..ETH_HDR_LEN + 24] == from_mac
+    {
+        out[ETH_HDR_LEN + 18..ETH_HDR_LEN + 24].copy_from_slice(&to_mac);
+    }
+    out
+}
+
+pub fn format_mac(mac: [u8; 6]) -> String {
+    format!(
+        "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
+    )
+}
+
+/// Zero-dependency Wireshark-compatible PCAPng writer (SHB + Ethernet IDB + EPB).
+pub struct PcapNgWriter {
+    file: File,
+}
+
+impl PcapNgWriter {
+    pub fn new(mut file: File, iface_name: &str) -> std::io::Result<Self> {
+        // Section Header Block (SHB)
+        let mut shb = Vec::with_capacity(28);
+        shb.extend_from_slice(&0x0a0d_0d0au32.to_le_bytes());
+        shb.extend_from_slice(&28u32.to_le_bytes());
+        shb.extend_from_slice(&0x1a2b_3c4du32.to_le_bytes());
+        shb.extend_from_slice(&1u16.to_le_bytes());
+        shb.extend_from_slice(&0u16.to_le_bytes());
+        shb.extend_from_slice(&(-1i64).to_le_bytes());
+        shb.extend_from_slice(&28u32.to_le_bytes());
+        file.write_all(&shb)?;
+
+        // Interface Description Block (IDB, LINKTYPE_ETHERNET = 1)
+        let name_bytes = iface_name.as_bytes();
+        let name_pad = (4 - (name_bytes.len() % 4)) % 4;
+        let opts_len = 4 + name_bytes.len() + name_pad + 4;
+        let idb_len = (20 + opts_len) as u32;
+        let mut idb = Vec::with_capacity(idb_len as usize);
+        idb.extend_from_slice(&0x0000_0001u32.to_le_bytes());
+        idb.extend_from_slice(&idb_len.to_le_bytes());
+        idb.extend_from_slice(&1u16.to_le_bytes());
+        idb.extend_from_slice(&0u16.to_le_bytes());
+        idb.extend_from_slice(&65535u32.to_le_bytes());
+        idb.extend_from_slice(&2u16.to_le_bytes());
+        idb.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        idb.extend_from_slice(name_bytes);
+        idb.resize(idb.len() + name_pad, 0);
+        idb.extend_from_slice(&0u32.to_le_bytes());
+        idb.extend_from_slice(&idb_len.to_le_bytes());
+        file.write_all(&idb)?;
+        file.flush()?;
+        Ok(Self { file })
+    }
+
+    pub fn write_packet(&mut self, frame: &[u8], comment: &str) {
+        let now_us = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_micros() as u64)
+            .unwrap_or(0);
+        let ts_high = (now_us >> 32) as u32;
+        let ts_low = (now_us & 0xffff_ffff) as u32;
+
+        let cap_len = frame.len().min(65535);
+        let frame_pad = (4 - (cap_len % 4)) % 4;
+
+        let comment_bytes = comment.as_bytes();
+        let comment_pad = (4 - (comment_bytes.len() % 4)) % 4;
+        let opts_len = if !comment_bytes.is_empty() {
+            4 + comment_bytes.len() + comment_pad + 4
+        } else {
+            0
+        };
+
+        let epb_len = (32 + cap_len + frame_pad + opts_len) as u32;
+        let mut epb = Vec::with_capacity(epb_len as usize);
+        epb.extend_from_slice(&0x0000_0006u32.to_le_bytes());
+        epb.extend_from_slice(&epb_len.to_le_bytes());
+        epb.extend_from_slice(&0u32.to_le_bytes());
+        epb.extend_from_slice(&ts_high.to_le_bytes());
+        epb.extend_from_slice(&ts_low.to_le_bytes());
+        epb.extend_from_slice(&(cap_len as u32).to_le_bytes());
+        epb.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+        epb.extend_from_slice(&frame[..cap_len]);
+        epb.resize(epb.len() + frame_pad, 0);
+
+        if !comment_bytes.is_empty() {
+            epb.extend_from_slice(&1u16.to_le_bytes());
+            epb.extend_from_slice(&(comment_bytes.len() as u16).to_le_bytes());
+            epb.extend_from_slice(comment_bytes);
+            epb.resize(epb.len() + comment_pad, 0);
+            epb.extend_from_slice(&0u32.to_le_bytes());
+        }
+
+        epb.extend_from_slice(&epb_len.to_le_bytes());
+        let _ = self.file.write_all(&epb);
+    }
+
+    pub fn flush(&mut self) {
+        let _ = self.file.flush();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn icmp_frag_needed_has_valid_checksums_and_mtu() {
+        let mut orig = vec![0u8; ETH_HDR_LEN + 20 + 20];
+        orig[0..6].copy_from_slice(&[0x52, 0x54, 0x00, 0x10, 0x00, 0x02]);
+        orig[6..12].copy_from_slice(&[0x52, 0x54, 0x00, 0x10, 0x00, 0x01]);
+        orig[12..14].copy_from_slice(&ETH_IP.to_be_bytes());
+        orig[14] = 0x45;
+        orig[16..18].copy_from_slice(&40u16.to_be_bytes());
+        orig[20..22].copy_from_slice(&0x4000u16.to_be_bytes()); // DF=1
+        orig[22] = 64;
+        orig[23] = PROTO_TCP;
+        orig[26..30].copy_from_slice(&[10, 0, 0, 1]);
+        orig[30..34].copy_from_slice(&[10, 0, 0, 2]);
+
+        let icmp = build_icmp_frag_needed(
+            &orig,
+            [0x52, 0x54, 0x00, 0x10, 0x00, 0x02],
+            Ipv4Addr::new(10, 0, 0, 2),
+            700,
+        )
+        .expect("build icmp frag needed");
+
+        let parsed = parse_ipv4(&icmp).expect("parse ipv4");
+        assert!(parsed.is_icmp());
+        assert_eq!(parsed.src_ip, Ipv4Addr::new(10, 0, 0, 2));
+        assert_eq!(parsed.dst_ip, Ipv4Addr::new(10, 0, 0, 1));
+        assert_eq!(internet_checksum(&icmp[ETH_HDR_LEN..ETH_HDR_LEN + 20]), 0);
+        assert_eq!(internet_checksum(&icmp[ETH_HDR_LEN + 20..]), 0);
+        let icmp_hdr = &icmp[ETH_HDR_LEN + 20..];
+        assert_eq!(icmp_hdr[0], 3);
+        assert_eq!(icmp_hdr[1], 4);
+        assert_eq!(u16::from_be_bytes([icmp_hdr[6], icmp_hdr[7]]), 700);
+    }
+
+    #[test]
+    fn mac_rewrite_roundtrip_updates_eth_and_arp() {
+        let base_mac = [0x52, 0x54, 0x00, 0x00, 0x00, 0x01];
+        let node_mac = [0x52, 0x54, 0x00, 0x10, 0x00, 0x09];
+        let mut arp = vec![0u8; ETH_HDR_LEN + 28];
+        arp[0..6].copy_from_slice(&[0xff; 6]);
+        arp[6..12].copy_from_slice(&base_mac);
+        arp[12..14].copy_from_slice(&ETH_ARP.to_be_bytes());
+        arp[14..16].copy_from_slice(&1u16.to_be_bytes());
+        arp[16..18].copy_from_slice(&ETH_IP.to_be_bytes());
+        arp[18] = 6;
+        arp[19] = 4;
+        arp[20..22].copy_from_slice(&1u16.to_be_bytes());
+        arp[22..28].copy_from_slice(&base_mac);
+
+        let tx = rewrite_tx_mac(&arp, base_mac, node_mac);
+        assert_eq!(&tx[6..12], &node_mac);
+        assert_eq!(parse_arp(&tx).unwrap().sender_mac, node_mac);
+    }
+}

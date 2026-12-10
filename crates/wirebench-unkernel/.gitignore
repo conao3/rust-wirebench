@@ -1,0 +1,15 @@
+/target
+/.hegel/
+bindings/python/target
+bindings/python/dist
+bindings/python/.venv
+bindings/python/.pytest_cache
+**/__pycache__/
+bindings/python/python/**/*.so
+bindings/python/python/**/*.pyd
+bindings/python/python/**/*.dylib
+**/*.rs.bk
+*.cwasm
+*.wasm
+*.erofs
+.DS_Store

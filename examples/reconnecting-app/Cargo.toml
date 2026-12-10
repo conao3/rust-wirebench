@@ -1,0 +1,16 @@
+[package]
+name = "reconnecting-app"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "echo-server"
+path = "src/echo_server.rs"
+
+[[bin]]
+name = "reconnecting-client"
+path = "src/reconnecting_client.rs"
+
+[dependencies]
+tokio = { version = "1", features = ["rt", "net", "io-util", "time", "macros"] }
