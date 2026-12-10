@@ -16,4 +16,4 @@ anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"
 tempfile = "3"
-unkernel-rs = { package = "wirebench-unkernel", version = "0.1.1", path = "../wirebench-unkernel" }
+unkernel-rs = { package = "wirebench-unkernel", version = "0.1.2", path = "../wirebench-unkernel" }

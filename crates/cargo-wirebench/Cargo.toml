@@ -18,8 +18,8 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1"
 clap = { version = "4.5", features = ["derive"] }
-unkernel-rs = { package = "wirebench-unkernel", version = "0.1.1", path = "../wirebench-unkernel" }
-wirebench = { version = "0.1.1", path = "../wirebench" }
+unkernel-rs = { package = "wirebench-unkernel", version = "0.1.2", path = "../wirebench-unkernel" }
+wirebench = { version = "0.1.2", path = "../wirebench" }
 
 [package.metadata.binstall]
 pkg-url = "{ repo }/releases/download/v{ version }/{ name }-v{ version }-{ target }{ archive-suffix }"
