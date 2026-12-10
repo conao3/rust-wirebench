@@ -1,11 +1,12 @@
 <p align="center">
-  <img src="docs/assets/banner.png" alt="wirebench: Test unmodified Rust network binaries across real Linux micro-VMs with programmable L2 fault injection" width="880">
+  <img src="https://raw.githubusercontent.com/conao3/rust-wirebench/main/docs/assets/banner.png" alt="wirebench: Test unmodified Rust network binaries across real Linux micro-VMs with programmable L2 fault injection" width="880">
 </p>
 
 <p align="center"><strong>Test unmodified Rust network binaries across real Linux micro-VMs with programmable L2 fault injection</strong></p>
 
 <p align="center">
   <a href="https://crates.io/crates/wirebench"><img src="https://img.shields.io/crates/v/wirebench" alt="crates.io"></a>
+  <a href="https://docs.rs/wirebench"><img src="https://img.shields.io/docsrs/wirebench" alt="docs.rs"></a>
   <a href="https://github.com/conao3/rust-wirebench/releases"><img src="https://img.shields.io/github/v/release/conao3/rust-wirebench" alt="GitHub Release"></a>
   <a href="https://github.com/conao3/rust-wirebench/actions/workflows/ci.yml"><img src="https://github.com/conao3/rust-wirebench/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/github/license/conao3/rust-wirebench" alt="License: Apache-2.0"></a>
@@ -15,6 +16,7 @@
 
 <p align="center">
   <a href="#why-wirebench">Why wirebench</a> |
+  <a href="#install">Install</a> |
   <a href="#quick-example">Quick Example</a> |
   <a href="#benchmarks-linux-x86_64-host-alpine-linux-734-aarch64-128-mibnode">Benchmarks</a> |
   <a href="#cli-cargo-wirebench">CLI</a> |
@@ -44,6 +46,25 @@ Built on [`unkernel-rs`](https://github.com/NJannasch/unkernel-rs) (`wasmtime` +
 - **Multi-node topologies:** Client/Server pairs, zero-VM virtual L2 switches (`builder.switch(...)`), and real Linux L3 routers (`builder.router(...)` with `net.ipv4.ip_forward=1` and `/proc/net/nf_conntrack`).
 - **Fast startup via `.ukram` live-RAM snapshot cache:** Boots a base Linux VM once, caches its RAM snapshot in memory and on disk, and restores every test node in parallel via `kw_resume`.
 - **Live streaming guest process API:** `node.spawn_binary(&bin, args)` streams stdout/stderr over `kwtty` with instant `wait_for_stdout(...)` wakeups and automatic cleanup on drop.
+
+## Install
+
+Add `wirebench` as a dev-dependency in your Rust crate:
+
+```bash
+cargo add --dev wirebench
+rustup target add aarch64-unknown-linux-musl
+```
+
+Optional CLI (`cargo-wirebench`):
+
+```bash
+# Prebuilt binary via cargo-binstall
+cargo binstall cargo-wirebench
+
+# Or build from crates.io
+cargo install cargo-wirebench
+```
 
 ## Quick Example
 
