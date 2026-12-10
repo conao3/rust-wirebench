@@ -1,12 +1,36 @@
-# `wirebench` (`rust-wirebench`)
+<p align="center">
+  <img src="docs/assets/banner.png" alt="wirebench: Test unmodified Rust network binaries across real Linux micro-VMs with programmable L2 fault injection" width="880">
+</p>
 
-Test **unmodified Rust network binaries** (`tokio`, `reqwest`, `hyper`, etc.) across **real Linux 7.x micro-VMs** with programmable L2 fault injection inside ordinary `cargo test` — **no `sudo`, no Docker, no KVM, no socket mocks**.
+<p align="center"><strong>Test unmodified Rust network binaries across real Linux micro-VMs with programmable L2 fault injection</strong></p>
 
-Built on [`unkernel-rs`](https://github.com/NJannasch/unkernel-rs) (`wasmtime` + Linux 7.3.4+ on WebAssembly).
+<p align="center">
+  <a href="https://crates.io/crates/wirebench"><img src="https://img.shields.io/crates/v/wirebench" alt="crates.io"></a>
+  <a href="https://github.com/conao3/rust-wirebench/releases"><img src="https://img.shields.io/github/v/release/conao3/rust-wirebench" alt="GitHub Release"></a>
+  <a href="https://github.com/conao3/rust-wirebench/actions/workflows/ci.yml"><img src="https://github.com/conao3/rust-wirebench/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/conao3/rust-wirebench" alt="License: Apache-2.0"></a>
+  <a href="Cargo.toml"><img src="https://img.shields.io/badge/Rust-edition%202024-orange" alt="Rust edition 2024"></a>
+  <a href="https://github.com/conao3/rust-wirebench/stargazers"><img src="https://img.shields.io/github/stars/conao3/rust-wirebench?style=flat" alt="GitHub stars"></a>
+</p>
+
+<p align="center">
+  <a href="#why-wirebench">Why wirebench</a> |
+  <a href="#quick-example">Quick Example</a> |
+  <a href="#benchmarks-linux-x86_64-host-alpine-linux-734-aarch64-128-mibnode">Benchmarks</a> |
+  <a href="#cli-cargo-wirebench">CLI</a> |
+  <a href="#upstream-unkernel-rs-patch">Upstream Patch</a> |
+  <a href="#license">License</a>
+</p>
+
+# wirebench
+
+Test **unmodified Rust network binaries** (`tokio`, `reqwest`, `hyper`, etc.) across **real Linux micro-VMs** with programmable L2 fault injection inside ordinary `cargo test`, with **no `sudo`, no Docker, no KVM, and no socket mocks**.
+
+Built on [`unkernel-rs`](https://github.com/NJannasch/unkernel-rs) (`wasmtime` + Linux on WebAssembly).
 
 ## Why `wirebench`?
 
-- **Real Linux 7.x TCP/IP stack:** No user-space socket shims (`turmoil`-style rewrites). Compile your actual server/client binaries for `aarch64-unknown-linux-musl` and run them unmodified across isolated Linux nodes.
+- **Real Linux TCP/IP stack:** No user-space socket shims (`turmoil`-style rewrites). Compile your actual server/client binaries for `aarch64-unknown-linux-musl` and run them unmodified across isolated Linux nodes.
 - **Programmable virtual L2 cables:** Live fault injection directly from Rust test assertions:
   - `cable.cut()` / `cable.reconnect()`
   - `cable.set_delay(Duration)` / `cable.set_jitter(Duration)`
@@ -17,7 +41,7 @@ Built on [`unkernel-rs`](https://github.com/NJannasch/unkernel-rs) (`wasmtime` +
   - `cable.on_packet(|pkt| PacketAction::Forward | Drop | Delay(_) | Modify(_))`
   - `lab.attach_nat(cable, wan_ip, Direction)` (stateful SNAT + conntrack table with `flush_conntrack()` & idle timeout)
   - `Lab::builder().pcap("lab.pcapng")` (Wireshark-compatible PCAPng capture)
-- **Multi-node topologies:** Client/Server pairs, zero-VM virtual L2 switches (`builder.switch(...)`), and real Linux 7.x L3 routers (`builder.router(...)` with `net.ipv4.ip_forward=1` and `/proc/net/nf_conntrack`).
+- **Multi-node topologies:** Client/Server pairs, zero-VM virtual L2 switches (`builder.switch(...)`), and real Linux L3 routers (`builder.router(...)` with `net.ipv4.ip_forward=1` and `/proc/net/nf_conntrack`).
 - **Fast startup via `.ukram` live-RAM snapshot cache:** Boots a base Linux VM once, caches its RAM snapshot in memory and on disk, and restores every test node in parallel via `kw_resume`.
 - **Live streaming guest process API:** `node.spawn_binary(&bin, args)` streams stdout/stderr over `kwtty` with instant `wait_for_stdout(...)` wakeups and automatic cleanup on drop.
 
@@ -62,7 +86,7 @@ fn client_recovers_after_cable_cut() -> wirebench::Result<()> {
 | 2-node cold boot (`snapshot_cache(false)`) | ~3,358 ms | ~54–205 ms | ~3,353–3,598 ms |
 | 2-node warm `.ukram` DiskCache (first test in process) | ~36 ms | ~32 ms | ~376 ms (incl. 308 ms `.ukram` load) |
 | 2-node warm `.ukram` MemoryCache (subsequent tests) | ~33–94 ms | ~34–81 ms | **~68–175 ms** |
-| 3-node routed topology (`Client — Router — Server`, MemoryCache) | ~36–98 ms | ~46–126 ms | **~82–224 ms** |
+| 3-node routed topology (`Client <-> Router <-> Server`, MemoryCache) | ~36–98 ms | ~46–126 ms | **~82–224 ms** |
 
 Base snapshot file size: **4.9 MiB** compressed (`.ukram`).
 Baseline real kernel-to-kernel ICMP RTT: **0.23–0.89 ms**; unmodified Tokio TCP ping-pong RTT: **0–3 ms** (under `cable.set_delay(80ms)`: **161–164 ms**).
@@ -93,4 +117,4 @@ gh workflow run release.yml --repo conao3/rust-wirebench --ref main -f version_b
 
 ## License
 
-Dual-licensed under MIT OR Apache-2.0.
+Licensed under [Apache-2.0](LICENSE).
