@@ -21,11 +21,10 @@ jobs:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: stable
-          components: clippy, rustfmt
-          targets: aarch64-unknown-linux-musl
+      - name: Install the Rust toolchain
+        run: rustup toolchain install
+      - name: Add the Rust target
+        run: rustup target add aarch64-unknown-linux-musl
       - name: Check formatting
         if: matrix.os == 'ubuntu-latest'
         run: cargo fmt -p wirebench -p cargo-wirebench -- --check
