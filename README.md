@@ -120,13 +120,11 @@ cargo wirebench cache           # Pre-warm the base Linux 7.x .ukram live-RAM sn
 cargo wirebench cache --clear   # Clear cached wirebench snapshots
 ```
 
-## Upstream `unkernel-rs` Patch
+## VM Runtime
 
-`wirebench` requires a small (~55-line) extension to `unkernel-rs v0.11.3` adding:
-1. `VmConfig::net_device: Option<NetDeviceFactory>` to attach custom `NetDevice` fabrics to `eth0` / `IRQ_NET_BIT`.
-2. `RamSnapshot::restore_with_config(...)` so a single cached base RAM snapshot can be restored into N distinct nodes, each bound to a fresh `FabricPort`.
-
-The patch is included in [`patches/unkernel-rs-net-device-hook.patch`](patches/unkernel-rs-net-device-hook.patch) and published as the workspace crate `wirebench-unkernel` until upstreamed.
+Wirebench uses `unkernel-rs` 0.12.0. Each lab node attaches its own fabric port to
+`eth0` through `NetDeviceFactory`. With the snapshot cache enabled, Wirebench
+restores each node from a shared base RAM snapshot using `RamSnapshot::restore_with_options`.
 
 ## Release
 

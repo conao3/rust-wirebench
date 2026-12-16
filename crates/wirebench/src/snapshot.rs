@@ -4,7 +4,7 @@
 //! `wasm_net` driver probes and creates `eth0` during boot), captures a [`RamSnapshot`] via
 //! `unkernel`'s `wasm_snapshot_point`, caches it in memory (`OnceLock`) AND atomically on disk
 //! under `~/.cache/unkernel-rs/wirebench/snapshots/`, and lets every test node restore via
-//! `RamSnapshot::restore_with_config` with its own fresh [`crate::fabric::FabricPort`].
+//! `RamSnapshot::restore_with_options` with its own fresh [`crate::fabric::FabricPort`].
 
 use std::collections::HashMap;
 use std::fs;
@@ -19,7 +19,7 @@ use unkernel_rs::{
 };
 
 /// Bump whenever the base snapshot image contents or ABI assumptions change.
-const SNAPSHOT_SCHEMA: &str = "wirebench-v1-uk0.11.3";
+const SNAPSHOT_SCHEMA: &str = "wirebench-v2-uk0.12";
 
 /// Boot-time MAC programmed into `eth0` inside the cached base snapshot.
 pub const SNAPSHOT_BASE_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x00, 0x00, 0x01];
@@ -132,13 +132,16 @@ pub fn acquire_base_snapshot(
         ));
     }
 
-    let base_cfg = make_base_vm_config(&key, offline);
+    let preload_cfg = make_base_vm_config(&key, offline);
+    Vm::preload(&preload_cfg).map_err(|e| anyhow!("preload unkernel artifacts: {e}"))?;
+    let offline_cfg = VmConfig {
+        offline: true,
+        ..preload_cfg
+    };
 
     // 2. Disk `.ukram` cache (~15-30 ms load, skips Linux boot across cargo test runs!)
     if !rebuild && path.is_file() {
-        // Ensure kernel module is preloaded in process cache
-        Vm::preload(&base_cfg).map_err(|e| anyhow!("preload unkernel artifacts: {e}"))?;
-        match RamSnapshot::load_with_config(&path, &base_cfg) {
+        match RamSnapshot::load_with_config(&path, &offline_cfg) {
             Ok(snap) => {
                 let size = fs::metadata(&path).ok().map(|m| m.len());
                 let arc = Arc::new(snap);
@@ -161,8 +164,10 @@ pub fn acquire_base_snapshot(
     }
 
     // 3. Cold-boot one clean VM with BootstrapNetDevice so `eth0` is probed, then snapshot RAM.
-    let mut boot_cfg = base_cfg.clone();
-    boot_cfg.net_device = Some(NetDeviceFactory::new(|_irq| Arc::new(BootstrapNetDevice)));
+    let mut boot_cfg = offline_cfg;
+    boot_cfg.net_device = Some(NetDeviceFactory::new(|_irq| {
+        Ok(Arc::new(BootstrapNetDevice))
+    }));
 
     let vm = Vm::boot(boot_cfg).map_err(|e| anyhow!("cold boot base VM for snapshot: {e}"))?;
 

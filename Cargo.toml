@@ -1,6 +1,5 @@
 [workspace]
 members = [
-    "crates/wirebench-unkernel",
     "crates/wirebench",
     "crates/cargo-wirebench",
 ]

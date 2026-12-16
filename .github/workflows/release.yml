@@ -20,8 +20,8 @@ concurrency:
 
 env:
   CRATE: cargo-wirebench
-  CRATES: wirebench-unkernel wirebench cargo-wirebench
-  VERSION_FILES: Cargo.toml Cargo.lock crates/wirebench/Cargo.toml crates/cargo-wirebench/Cargo.toml
+  CRATES: wirebench cargo-wirebench
+  VERSION_FILES: Cargo.toml Cargo.lock crates/cargo-wirebench/Cargo.toml
   DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
   CARGO_TERM_COLOR: always
 
@@ -74,7 +74,6 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           sed -i "0,/^version = \".*\"/s//version = \"$VERSION\"/" Cargo.toml
-          sed -i "s/package = \"wirebench-unkernel\", version = \"[^\"]*\"/package = \"wirebench-unkernel\", version = \"$VERSION\"/" crates/wirebench/Cargo.toml crates/cargo-wirebench/Cargo.toml
           sed -i "s/wirebench = { version = \"[^\"]*\"/wirebench = { version = \"$VERSION\"/" crates/cargo-wirebench/Cargo.toml
           cargo update --workspace
           git config user.name "github-actions[bot]"

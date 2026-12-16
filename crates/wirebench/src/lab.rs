@@ -8,7 +8,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
-use unkernel_rs::{ExecOptions, ExecResult, NetDeviceFactory, Vm, VmConfig};
+use unkernel_rs::{
+    ExecOptions, ExecResult, NetConfig, NetDeviceFactory, RestoreOptions, Vm, VmConfig,
+};
 
 use crate::binary::GuestBinary;
 use crate::fabric::{Cable, Direction, EndpointKind, Fabric, SubnetIp};
@@ -372,17 +374,15 @@ impl LabBuilder {
                     };
                     let fab_factory = Arc::clone(&fab);
                     let factory = NetDeviceFactory::new(move |raise_irq| {
-                        fab_factory.attach_vm_port(ep_id, wire_mac_initial, raise_irq)
+                        Ok(fab_factory.attach_vm_port(ep_id, wire_mac_initial, raise_irq))
                     });
 
                     let vm = if let Some(snap) = snap_opt {
-                        snap.restore_with_config(|cfg| {
-                            cfg.offline = true;
-                            cfg.net_device = Some(factory);
-                            cfg.switch = None;
-                            cfg.net.enabled = false;
-                            cfg.vm_timeout = Some(Duration::from_secs(120));
-                        })
+                        snap.restore_with_options(
+                            RestoreOptions::new()
+                                .net(NetConfig::default())
+                                .net_device(factory),
+                        )
                         .map_err(|e| anyhow!("[{}] restore RAM snapshot failed: {e}", spec.name))?
                     } else {
                         let mut cfg = VmConfig {

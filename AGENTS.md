@@ -4,7 +4,6 @@ Development and release conventions for `conao3/rust-wirebench`.
 
 ## Workspace Structure
 
-- `crates/wirebench-unkernel`: Patched `unkernel-rs` runtime with `NetDeviceFactory` and `RamSnapshot::restore_with_config`.
 - `crates/wirebench`: Core Rust testing library (`Lab`, `Cable`, `NatTable`, `GuestBinary`, `GuestProcess`).
 - `crates/cargo-wirebench`: Cargo subcommand (`cargo wirebench doctor | cache | test`).
 - `examples/reconnecting-app`: Unmodified Tokio TCP client/server compiled to `aarch64-unknown-linux-musl` for E2E tests.
@@ -13,8 +12,8 @@ Development and release conventions for `conao3/rust-wirebench`.
 
 ```bash
 cargo fmt --all -- --check
-cargo clippy -p wirebench -p cargo-wirebench --all-targets -- -D warnings
-cargo test --release --workspace -- --test-threads=1
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --locked --release --workspace -- --test-threads=1
 cargo publish --workspace --locked --dry-run
 ```
 
