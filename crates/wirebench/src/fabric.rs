@@ -17,6 +17,7 @@ use crate::packet::{
     parse_ethernet, parse_ipv4, rewrite_rx_mac, rewrite_tx_mac,
 };
 
+const MAX_HOP_DEPTH: u8 = 8;
 const MAX_RX_QUEUE_FRAMES: usize = 2048;
 const MAX_DELAYED_FRAMES: usize = 4096;
 const MAX_DELAYED_BYTES: usize = 16 << 20;
@@ -222,7 +223,8 @@ struct FabricInner {
     pcap: Option<PcapNgWriter>,
 }
 
-type ScheduledDelivery = (Instant, u64, usize, usize, usize, Vec<u8>); // (due, seq, cable_id, ingress_cable_id, dst_endpoint_id, frame)
+// (due, sequence, cable, destination, hop depth at delivery, frame)
+type ScheduledDelivery = (Instant, u64, usize, usize, u8, Vec<u8>);
 
 #[derive(Default)]
 struct DelayQueueState {
@@ -529,7 +531,7 @@ impl Fabric {
         mut frame: Vec<u8>,
         hop_depth: u8,
     ) {
-        if hop_depth > 8 {
+        if hop_depth > MAX_HOP_DEPTH {
             return;
         }
         let Some((_, _, ethertype)) = parse_ethernet(&frame) else {
@@ -703,7 +705,7 @@ impl Fabric {
             if total_delay.is_zero() {
                 self.deliver_to_endpoint(cable_id, dst_id, f, hop_depth + 1);
             } else {
-                self.schedule_delayed(cable_id, dst_id, total_delay, f);
+                self.schedule_delayed(cable_id, dst_id, total_delay, hop_depth + 1, f);
             }
         }
     }
@@ -713,6 +715,7 @@ impl Fabric {
         cable_id: usize,
         dst_id: usize,
         delay: Duration,
+        hop_depth: u8,
         frame: Vec<u8>,
     ) {
         let Some(due) = Instant::now().checked_add(delay) else {
@@ -731,11 +734,11 @@ impl Fabric {
             if std::thread::Builder::new()
                 .name("wirebench-fabric-delay".into())
                 .spawn(move || {
-                    while let Some((_, _, cid, _, target_id, pkt)) = sched.next_due() {
+                    while let Some((_, _, cid, target_id, depth, pkt)) = sched.next_due() {
                         let Some(fab) = weak.upgrade() else {
                             break;
                         };
-                        fab.deliver_delayed(cid, target_id, pkt);
+                        fab.deliver_delayed(cid, target_id, depth, pkt);
                     }
                 })
                 .is_err()
@@ -748,11 +751,17 @@ impl Fabric {
         let seq = st.seq;
         st.seq = seq.wrapping_add(1);
         st.heap
-            .push(Reverse((due, seq, cable_id, cable_id, dst_id, frame)));
+            .push(Reverse((due, seq, cable_id, dst_id, hop_depth, frame)));
         self.delayed.wake.notify_one();
     }
 
-    fn deliver_delayed(self: &Arc<Self>, cable_id: usize, dst_id: usize, frame: Vec<u8>) {
+    fn deliver_delayed(
+        self: &Arc<Self>,
+        cable_id: usize,
+        dst_id: usize,
+        hop_depth: u8,
+        frame: Vec<u8>,
+    ) {
         // Re-check whether the cable was cut while the frame was in flight
         let still_cut = {
             let inner = self.inner.lock().unwrap();
@@ -769,7 +778,7 @@ impl Fabric {
             inner.cables[cable_id].stats.dropped_cut += 1;
             return;
         }
-        self.deliver_to_endpoint(cable_id, dst_id, frame, 1);
+        self.deliver_to_endpoint(cable_id, dst_id, frame, hop_depth);
     }
 
     fn deliver_to_endpoint(
@@ -1045,5 +1054,35 @@ impl Cable {
     pub fn stats(&self) -> CableStats {
         let inner = self.fabric.inner.lock().unwrap();
         inner.cables[self.cable_id].stats.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delayed_switch_delivery_respects_the_existing_hop_limit() {
+        let fabric = Fabric::new(42);
+        let sender_mac = [0x02, 0, 0, 0, 0, 1];
+        let sender = fabric.add_endpoint("sender".into(), EndpointKind::Vm, sender_mac, vec![]);
+        let switch = fabric.add_endpoint("switch".into(), EndpointKind::Switch, [0; 6], vec![]);
+        let peer = fabric.add_endpoint(
+            "peer".into(),
+            EndpointKind::Vm,
+            [0x02, 0, 0, 0, 0, 2],
+            vec![],
+        );
+        let ingress = fabric.add_cable("ingress".into(), sender, switch);
+        let egress = fabric.add_cable("egress".into(), switch, peer);
+        let mut frame = vec![0u8; 60];
+        frame[..6].fill(0xff);
+        frame[6..12].copy_from_slice(&sender_mac);
+        frame[12..14].copy_from_slice(&0x88b5u16.to_be_bytes());
+
+        fabric.deliver_delayed(ingress.cable_id, switch, MAX_HOP_DEPTH, frame.clone());
+        assert_eq!(egress.stats().total_frames(), 0);
+        fabric.deliver_delayed(ingress.cable_id, switch, MAX_HOP_DEPTH - 1, frame);
+        assert_eq!(egress.stats().total_frames(), 1);
     }
 }

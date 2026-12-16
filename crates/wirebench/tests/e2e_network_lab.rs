@@ -581,3 +581,43 @@ fn e2e_virtual_switch_per_leg_fault_isolation() {
         Some(0)
     );
 }
+
+#[test]
+fn e2e_invalid_interface_configuration_fails_the_build() {
+    let err = Lab::builder()
+        .offline(true)
+        .node("invalid", |n| n.ip("192.0.2.1/24").mtu(1))
+        .node("peer", |n| n.ip("192.0.2.2/24"))
+        .cable("link", "invalid", "peer")
+        .build()
+        .err()
+        .expect("the guest kernel should reject this MTU");
+    assert!(
+        err.to_string()
+            .contains("[invalid] guest network setup exited"),
+        "{err}"
+    );
+}
+
+#[test]
+fn e2e_guest_process_streams_keep_stdout_stderr_and_status_separate() {
+    let lab = Lab::builder()
+        .offline(true)
+        .node("guest", |n| n)
+        .build()
+        .expect("boot guest");
+    let process = lab
+        .node("guest")
+        .spawn_shell("printf 'ready\\n'; printf 'note\\n' >&2; exit 7")
+        .expect("spawn local guest process");
+
+    let timeout = Duration::from_secs(5);
+    assert_eq!(
+        process.wait_for_stdout("ready", timeout).unwrap(),
+        "ready\n"
+    );
+    assert_eq!(process.wait_for_stderr("note", timeout).unwrap(), "note\n");
+    let status = process.wait(timeout).unwrap();
+    assert_eq!(status.exit_code, Some(7));
+    assert_eq!(status.signal, None);
+}

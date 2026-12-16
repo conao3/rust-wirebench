@@ -76,6 +76,16 @@ struct ProcessState {
     error: Option<String>,
 }
 
+impl ProcessState {
+    fn exit_description(&self) -> String {
+        if let Some(error) = &self.error {
+            format!("kwtty error: {error}")
+        } else {
+            format!("exit status: {:?}", self.status)
+        }
+    }
+}
+
 /// Handle to a running background process inside a guest Linux node.
 ///
 /// Automatically kills the guest process on drop if it is still running.
@@ -98,11 +108,6 @@ impl GuestProcess {
         if opts.program.is_empty() {
             bail!("spawn requires a non-empty program name");
         }
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let stream = vm
-            .vsock_connect(TTY_PORT, Duration::from_secs(10))
-            .map_err(|e| anyhow!("[{node_name}] kwtty vsock connect failed: {e}"))?;
-
         let open_payload = encode_open_payload(
             &opts.program,
             &opts.args,
@@ -111,6 +116,10 @@ impl GuestProcess {
             &opts.env,
         )?;
         let open_frame = encode_frame(FRAME_OPEN, 0, &open_payload)?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let stream = vm
+            .vsock_connect(TTY_PORT, Duration::from_secs(10))
+            .map_err(|e| anyhow!("[{node_name}] kwtty vsock connect failed: {e}"))?;
         stream
             .write_all_deadline(&open_frame, Some(deadline))
             .map_err(|e| anyhow!("[{node_name}] kwtty write OPEN failed: {e}"))?;
@@ -138,10 +147,9 @@ impl GuestProcess {
             .name(reader_name)
             .spawn(move || {
                 loop {
-                    match read_frame(
-                        &reader_stream,
-                        Some(Instant::now() + Duration::from_millis(250)),
-                    ) {
+                    // Mid-frame deadlines would discard bytes already read on timeout.
+                    // Dropping the handle resets the stream and wakes this blocking read.
+                    match read_frame(&reader_stream, None) {
                         Ok((ftype, flags, payload)) => {
                             let (lock, cv) = &*reader_shared;
                             let mut st = lock.lock().unwrap();
@@ -198,22 +206,20 @@ impl GuestProcess {
                                 }
                             }
                         }
-                        Err(e) if e.kind() == io::ErrorKind::TimedOut => {
-                            let (lock, _) = &*reader_shared;
-                            if lock.lock().unwrap().exited {
-                                break;
-                            }
-                            continue;
-                        }
-                        Err(_) => {
+                        Err(error) => {
                             let (lock, cv) = &*reader_shared;
                             let mut st = lock.lock().unwrap();
                             st.exited = true;
+                            st.error = Some(format!("read failed before process exit: {error}"));
                             cv.notify_all();
                             break;
                         }
                     }
                 }
+            })
+            .map_err(|error| {
+                stream.reset();
+                anyhow!("[{node_name}] start kwtty reader thread: {error}")
             })?;
 
         Ok(Self {
@@ -268,10 +274,10 @@ impl GuestProcess {
             }
             if st.exited {
                 bail!(
-                    "[{}:{}] process exited ({:?}) before stderr matched {:?}\nstdout:\n{}\nstderr:\n{}",
+                    "[{}:{}] process ended ({}) before stderr matched {:?}\nstdout:\n{}\nstderr:\n{}",
                     self.node_name,
                     self.program,
-                    st.status,
+                    st.exit_description(),
                     needle,
                     String::from_utf8_lossy(&st.stdout),
                     text,
@@ -311,10 +317,10 @@ impl GuestProcess {
             }
             if st.exited {
                 bail!(
-                    "[{}:{}] process exited ({:?}) before stdout matched {:?}\nstdout:\n{}\nstderr:\n{}",
+                    "[{}:{}] process ended ({}) before stdout matched {:?}\nstdout:\n{}\nstderr:\n{}",
                     self.node_name,
                     self.program,
-                    st.status,
+                    st.exit_description(),
                     description,
                     text,
                     String::from_utf8_lossy(&st.stderr),

@@ -14,3 +14,6 @@ path = "src/reconnecting_client.rs"
 
 [dependencies]
 tokio = { version = "1", features = ["rt", "net", "io-util", "time", "macros"] }
+
+# The fixture is built independently for the guest target, even in nested worktrees.
+[workspace]

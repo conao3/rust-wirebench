@@ -100,6 +100,12 @@ fn client_recovers_after_cable_cut() -> wirebench::Result<()> {
 }
 ```
 
+To check a topology without booting any guests, call `builder.validate()?` before
+`builder.build()?`. Validation checks VM resources, endpoint and cable names,
+link references, and node MAC addresses without preloading artifacts or opening
+a packet capture file. `build()` also validates before taking those steps and
+reports guest network configuration errors separately.
+
 ## Benchmarks (Linux `x86_64` host, Alpine Linux 7.3.4+ `aarch64`, 128 MiB/node)
 
 | Scenario | VM Boot/Restore | Guest Net Config | Total Lab Startup |

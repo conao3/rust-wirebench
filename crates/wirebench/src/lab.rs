@@ -1,6 +1,6 @@
 //! Declarative multi-node Linux 7.x network test lab (`LabBuilder`, `Lab`, `Node`).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
@@ -257,15 +257,67 @@ impl LabBuilder {
         self
     }
 
+    /// Check the lab configuration without booting VMs, preloading artifacts, or
+    /// creating a packet capture. Guest kernel configuration is checked by [`Self::build`].
+    pub fn validate(&self) -> Result<()> {
+        if self.nodes.is_empty() {
+            bail!("LabBuilder requires at least one node");
+        }
+        if self.memory_mib == 0 || self.cpus == 0 {
+            bail!("LabBuilder requires nonzero guest memory and CPU count");
+        }
+
+        let mut endpoints = HashSet::new();
+        let mut mac_owners = HashMap::new();
+        for (idx, spec) in self.nodes.iter().enumerate() {
+            if !endpoints.insert(spec.name.as_str()) {
+                bail!("duplicate endpoint name {:?}", spec.name);
+            }
+            let mac = spec.mac.unwrap_or_else(|| allocate_mac(idx));
+            if mac == [0; 6] || (mac[0] & 1) != 0 {
+                bail!(
+                    "node {:?} requires a nonzero unicast MAC, got {}",
+                    spec.name,
+                    format_mac(mac)
+                );
+            }
+            if let Some(previous) = mac_owners.insert(mac, spec.name.as_str()) {
+                bail!(
+                    "nodes {previous:?} and {:?} share MAC {}",
+                    spec.name,
+                    format_mac(mac)
+                );
+            }
+        }
+        for name in &self.switches {
+            if !endpoints.insert(name) {
+                bail!("duplicate endpoint name {name:?}");
+            }
+        }
+
+        let mut cable_names = HashSet::new();
+        for (name, a, b) in &self.cables {
+            if !cable_names.insert(name) {
+                bail!("duplicate cable name {name:?}");
+            }
+            for endpoint in [a, b] {
+                if !endpoints.contains(endpoint.as_str()) {
+                    bail!("cable {name:?} references unknown endpoint {endpoint:?}");
+                }
+            }
+            if a == b {
+                bail!("cable {name:?} cannot connect endpoint {a:?} to itself");
+            }
+        }
+        Ok(())
+    }
+
     /// Boot (or restore from snapshot) all nodes in parallel, configure guest Linux networking,
     /// and return a live [`Lab`].
     pub fn build(self) -> Result<Lab> {
         let t_total = Instant::now();
-        if self.nodes.is_empty() {
-            bail!("LabBuilder requires at least one node");
-        }
+        self.validate()?;
 
-        // Validate unique names
         let mut endpoint_ids: HashMap<String, usize> = HashMap::new();
         let fabric = Fabric::new(self.seed);
         if let Some(pcap_path) = &self.pcap_path {
@@ -282,9 +334,6 @@ impl LabBuilder {
         let mut node_ep_info: Vec<(NodeSpec, usize, [u8; 6])> =
             Vec::with_capacity(self.nodes.len());
         for (idx, spec) in self.nodes.into_iter().enumerate() {
-            if endpoint_ids.contains_key(&spec.name) {
-                bail!("duplicate endpoint name {:?}", spec.name);
-            }
             let mac = spec.mac.unwrap_or_else(|| allocate_mac(idx));
             let ep_id =
                 fabric.add_endpoint(spec.name.clone(), EndpointKind::Vm, mac, spec.ips.clone());
@@ -293,9 +342,6 @@ impl LabBuilder {
         }
 
         for sw_name in self.switches {
-            if endpoint_ids.contains_key(&sw_name) {
-                bail!("duplicate endpoint name {:?}", sw_name);
-            }
             let ep_id =
                 fabric.add_endpoint(sw_name.clone(), EndpointKind::Switch, [0; 6], Vec::new());
             endpoint_ids.insert(sw_name, ep_id);
@@ -303,18 +349,8 @@ impl LabBuilder {
 
         let mut cables_map: BTreeMap<String, Cable> = BTreeMap::new();
         for (cname, ep_a, ep_b) in self.cables {
-            if cables_map.contains_key(&cname) {
-                bail!("duplicate cable name {cname:?}");
-            }
-            let Some(&id_a) = endpoint_ids.get(&ep_a) else {
-                bail!("cable {cname:?} references unknown endpoint {ep_a:?}");
-            };
-            let Some(&id_b) = endpoint_ids.get(&ep_b) else {
-                bail!("cable {cname:?} references unknown endpoint {ep_b:?}");
-            };
-            if id_a == id_b {
-                bail!("cable {cname:?} cannot connect endpoint {ep_a:?} to itself");
-            }
+            let id_a = endpoint_ids[&ep_a];
+            let id_b = endpoint_ids[&ep_b];
             let cable = fabric.add_cable(cname.clone(), id_a, id_b);
             cables_map.insert(cname, cable);
         }
@@ -356,6 +392,7 @@ impl LabBuilder {
         // Boot or restore all VM nodes in parallel
         let t_boot = Instant::now();
         let mut boot_handles = Vec::with_capacity(node_ep_info.len());
+        let mut boot_error = None;
         for (spec, ep_id, mac) in node_ep_info {
             let fab = Arc::clone(&fabric);
             let snap_opt = base_snapshot.clone();
@@ -365,67 +402,86 @@ impl LabBuilder {
             let cache_dir = self.cache_dir.clone();
             let hosts_base = shared_hosts.clone();
 
-            boot_handles.push(std::thread::spawn(
-                move || -> Result<(String, Node, u64)> {
-                    let wire_mac_initial = if snap_opt.is_some() {
-                        SNAPSHOT_BASE_MAC
-                    } else {
-                        mac
-                    };
-                    let fab_factory = Arc::clone(&fab);
-                    let factory = NetDeviceFactory::new(move |raise_irq| {
-                        Ok(fab_factory.attach_vm_port(ep_id, wire_mac_initial, raise_irq))
-                    });
+            let name = spec.name.clone();
+            let handle = std::thread::Builder::new().spawn(move || -> Result<(Node, u64)> {
+                let wire_mac_initial = if snap_opt.is_some() {
+                    SNAPSHOT_BASE_MAC
+                } else {
+                    mac
+                };
+                let fab_factory = Arc::clone(&fab);
+                let factory = NetDeviceFactory::new(move |raise_irq| {
+                    Ok(fab_factory.attach_vm_port(ep_id, wire_mac_initial, raise_irq))
+                });
 
-                    let vm = if let Some(snap) = snap_opt {
-                        snap.restore_with_options(
-                            RestoreOptions::new()
-                                .net(NetConfig::default())
-                                .net_device(factory),
-                        )
-                        .map_err(|e| anyhow!("[{}] restore RAM snapshot failed: {e}", spec.name))?
-                    } else {
-                        let mut cfg = VmConfig {
-                            memory_mib,
-                            cpus,
-                            distro: Some(distro),
-                            cache_dir,
-                            offline: true,
-                            net_device: Some(factory),
-                            vm_timeout: Some(Duration::from_secs(120)),
-                            ..VmConfig::default()
-                        };
-                        cfg.net.enabled = false;
-                        Vm::boot(cfg)
-                            .map_err(|e| anyhow!("[{}] cold boot failed: {e}", spec.name))?
+                let vm = if let Some(snap) = snap_opt {
+                    snap.restore_with_options(
+                        RestoreOptions::new()
+                            .net(NetConfig::default())
+                            .net_device(factory),
+                    )
+                    .map_err(|e| anyhow!("[{}] restore RAM snapshot failed: {e}", spec.name))?
+                } else {
+                    let mut cfg = VmConfig {
+                        memory_mib,
+                        cpus,
+                        distro: Some(distro),
+                        cache_dir,
+                        offline: true,
+                        net_device: Some(factory),
+                        vm_timeout: Some(Duration::from_secs(120)),
+                        ..VmConfig::default()
                     };
+                    cfg.net.enabled = false;
+                    Vm::boot(cfg).map_err(|e| anyhow!("[{}] cold boot failed: {e}", spec.name))?
+                };
 
-                    let t_net = Instant::now();
-                    configure_guest_network(&vm, &fab, ep_id, &spec, mac, &hosts_base)?;
-                    let net_ms = t_net.elapsed().as_millis() as u64;
+                let t_net = Instant::now();
+                configure_guest_network(&vm, &fab, ep_id, &spec, mac, &hosts_base)?;
+                let net_ms = t_net.elapsed().as_millis() as u64;
 
-                    let ips: Vec<Ipv4Addr> = spec.ips.iter().map(|s| s.ip).collect();
-                    let node = Node {
-                        name: spec.name.clone(),
-                        vm,
-                        ips,
-                        mac,
-                        mounted_dirs: Mutex::new(HashMap::new()),
-                        next_mount_idx: Mutex::new(0),
-                    };
-                    Ok((spec.name, node, net_ms))
-                },
-            ));
+                let ips: Vec<Ipv4Addr> = spec.ips.iter().map(|s| s.ip).collect();
+                let node = Node {
+                    name: spec.name.clone(),
+                    vm,
+                    ips,
+                    mac,
+                    mounted_dirs: Mutex::new(HashMap::new()),
+                    next_mount_idx: Mutex::new(0),
+                };
+                Ok((node, net_ms))
+            });
+            match handle {
+                Ok(handle) => boot_handles.push((name, handle)),
+                Err(error) => {
+                    boot_error = Some(anyhow!("[{name}] start node boot thread: {error}"));
+                    break;
+                }
+            }
         }
 
         let mut nodes_map: BTreeMap<String, Node> = BTreeMap::new();
         let mut max_net_ms = 0u64;
-        for h in boot_handles {
-            let (name, node, net_ms) = h
+        // Always join every started worker, so a failed build cannot leave peers booting
+        // or configuring VMs after the caller has received the error.
+        for (name, handle) in boot_handles {
+            let result = handle
                 .join()
-                .map_err(|_| anyhow!("node boot thread panicked"))??;
-            max_net_ms = max_net_ms.max(net_ms);
-            nodes_map.insert(name, node);
+                .map_err(|_| anyhow!("[{name}] node boot thread panicked"))
+                .and_then(|result| result);
+            match result {
+                Ok((node, net_ms)) => {
+                    max_net_ms = max_net_ms.max(net_ms);
+                    nodes_map.insert(name, node);
+                }
+                Err(error) => {
+                    boot_error.get_or_insert(error);
+                }
+            }
+        }
+        if let Some(error) = boot_error {
+            fabric.shutdown();
+            return Err(error);
         }
 
         let boot_plus_net_ms = t_boot.elapsed().as_millis() as u64;
@@ -463,8 +519,11 @@ fn configure_guest_network(
     }
 
     let mac_str = format_mac(mac);
-    let mut script = String::new();
-    script.push_str(&format!("hostname '{}' 2>/dev/null || true\n", spec.name));
+    let mut script = String::from("set -e\n");
+    script.push_str(&format!(
+        "hostname {} 2>/dev/null || true\n",
+        shell_quote(&spec.name),
+    ));
     script.push_str("ip link set lo up 2>/dev/null || true\n");
     script.push_str("ip link set dev eth0 down 2>/dev/null || true\n");
     script.push_str(&format!(
@@ -482,7 +541,10 @@ fn configure_guest_network(
         script.push_str(&format!("ip route replace default via {gw} dev eth0\n"));
     }
     for (dest, via) in &spec.routes {
-        script.push_str(&format!("ip route replace {dest} via {via} dev eth0\n"));
+        script.push_str(&format!(
+            "ip route replace {} via {via} dev eth0\n",
+            shell_quote(dest),
+        ));
     }
     if spec.ip_forward {
         script.push_str("sysctl -q -w net.ipv4.ip_forward=1\n");
@@ -765,6 +827,10 @@ impl Node {
     }
 }
 
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
 fn allocate_mac(index: usize) -> [u8; 6] {
     let hi = ((index + 1) >> 8) as u8;
     let lo = ((index + 1) & 0xff) as u8;
@@ -785,4 +851,68 @@ fn parse_cidr(cidr: &str) -> Result<SubnetIp> {
         bail!("prefix length {prefix_len} exceeds 32");
     }
     Ok(SubnetIp { ip, prefix_len })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_topology_without_touching_existing_capture() {
+        let dir = tempfile::tempdir().unwrap();
+        let capture = dir.path().join("lab.pcapng");
+        std::fs::write(&capture, b"existing capture").unwrap();
+
+        let builder = Lab::builder()
+            .pcap(&capture)
+            .node("client", |n| n.ip("192.0.2.2/24"))
+            .cable("uplink", "client", "missing");
+        let err = builder.validate().unwrap_err();
+        assert!(err.to_string().contains("unknown endpoint \"missing\""));
+        let build_error = builder.build().err().expect("invalid lab should not boot");
+        assert_eq!(build_error.to_string(), err.to_string());
+        assert_eq!(std::fs::read(capture).unwrap(), b"existing capture");
+    }
+
+    #[test]
+    fn validates_routed_topology_with_switch() {
+        Lab::builder()
+            .node("client", |n| n.ip("192.0.2.2/24").gateway("192.0.2.1"))
+            .router("router", |n| n.ip("192.0.2.1/24").ip("198.51.100.1/24"))
+            .node("server", |n| n.ip("198.51.100.2/24"))
+            .switch("lan")
+            .cable("access", "client", "lan")
+            .cable("uplink", "lan", "router")
+            .cable("wan", "router", "server")
+            .validate()
+            .unwrap();
+    }
+
+    #[test]
+    fn refuses_ambiguous_endpoint_and_cable_definitions() {
+        let topology = || Lab::builder().node("client", |n| n).switch("lan");
+        for (builder, expected) in [
+            (Lab::builder(), "at least one node"),
+            (topology().cpus(0), "nonzero guest memory and CPU count"),
+            (topology().switch("client"), "duplicate endpoint name"),
+            (topology().cable("loop", "lan", "lan"), "to itself"),
+            (
+                topology()
+                    .cable("link", "client", "lan")
+                    .cable("link", "lan", "client"),
+                "duplicate cable name",
+            ),
+            (
+                topology().node("server", |n| n.mac(allocate_mac(0))),
+                "share MAC",
+            ),
+            (
+                Lab::builder().node("client", |n| n.mac([0xff; 6])),
+                "requires a nonzero unicast MAC",
+            ),
+        ] {
+            let err = builder.validate().unwrap_err();
+            assert!(err.to_string().contains(expected), "{err}");
+        }
+    }
 }
