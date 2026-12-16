@@ -585,7 +585,6 @@ fn e2e_virtual_switch_per_leg_fault_isolation() {
 #[test]
 fn e2e_invalid_interface_configuration_fails_the_build() {
     let err = Lab::builder()
-        .offline(true)
         .node("invalid", |n| n.ip("192.0.2.1/24").mtu(1))
         .node("peer", |n| n.ip("192.0.2.2/24"))
         .cable("link", "invalid", "peer")
@@ -602,7 +601,6 @@ fn e2e_invalid_interface_configuration_fails_the_build() {
 #[test]
 fn e2e_guest_process_streams_keep_stdout_stderr_and_status_separate() {
     let lab = Lab::builder()
-        .offline(true)
         .node("guest", |n| n)
         .build()
         .expect("boot guest");
