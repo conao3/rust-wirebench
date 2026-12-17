@@ -19,7 +19,7 @@ path = "src/main.rs"
 anyhow = "1"
 clap = { version = "4.6", features = ["derive"] }
 unkernel-rs = "0.12.0"
-wirebench = { version = "0.1.2", path = "../wirebench" }
+wirebench = { version = "0.1.3", path = "../wirebench" }
 
 [package.metadata.binstall]
 pkg-url = "{ repo }/releases/download/v{ version }/{ name }-v{ version }-{ target }{ archive-suffix }"
