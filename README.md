@@ -128,7 +128,7 @@ cargo wirebench cache --clear   # Clear cached wirebench snapshots
 
 ## VM Runtime
 
-Wirebench uses `unkernel-rs` 0.12.0. Each lab node attaches its own fabric port to
+Wirebench uses `unkernel-rs` 0.13.0. Each lab node attaches its own fabric port to
 `eth0` through `NetDeviceFactory`. With the snapshot cache enabled, Wirebench
 restores each node from a shared base RAM snapshot using `RamSnapshot::restore_with_options`.
 

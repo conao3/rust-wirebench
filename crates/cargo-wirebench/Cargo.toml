@@ -18,7 +18,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1"
 clap = { version = "4.6", features = ["derive"] }
-unkernel-rs = "0.12.0"
+unkernel-rs = "0.13.0"
 wirebench = { version = "0.1.3", path = "../wirebench" }
 
 [package.metadata.binstall]
