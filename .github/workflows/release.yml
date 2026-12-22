@@ -50,6 +50,14 @@ jobs:
           persist-credentials: false
       - name: Install the Rust toolchain
         run: rustup toolchain install
+      - name: Add the Rust target
+        run: rustup target add aarch64-unknown-linux-musl
+      - name: Check formatting, lints, and unit tests
+        run: |
+          cargo fmt --all -- --check
+          cargo fmt --manifest-path examples/reconnecting-app/Cargo.toml -- --check
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo test --locked --workspace --lib --bins
       - name: Choose version
         id: version
         env:
@@ -147,19 +155,40 @@ jobs:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
           VERSION: ${{ needs.check.outputs.version }}
         run: |
+          sparse_index_url() {
+            local name="${1,,}"
+            local len="${#name}"
+            case "$len" in
+              1) echo "https://index.crates.io/1/$name" ;;
+              2) echo "https://index.crates.io/2/$name" ;;
+              3) echo "https://index.crates.io/3/${name:0:1}/$name" ;;
+              *) echo "https://index.crates.io/${name:0:2}/${name:2:2}/$name" ;;
+            esac
+          }
+          in_sparse_index() {
+            local url="$1"
+            curl -fsSL -H "Cache-Control: no-cache" -A "wirebench-release/1" "$url" 2>/dev/null \
+              | jq -e --arg v "$VERSION" 'select(.vers == $v)' > /dev/null 2>&1
+          }
           for crate in $CRATES; do
-            if curl -sf -A "wirebench-release/1" "https://crates.io/api/v1/crates/$crate/$VERSION" > /dev/null; then
+            index_url=$(sparse_index_url "$crate")
+            if in_sparse_index "$index_url"; then
               echo "$crate $VERSION is already published"
               continue
             fi
             cargo publish -p "$crate" --locked
-            for _ in $(seq 1 30); do
-              if curl -sf -A "wirebench-release/1" "https://crates.io/api/v1/crates/$crate/$VERSION" > /dev/null; then
+            indexed=0
+            for _ in $(seq 1 60); do
+              if in_sparse_index "$index_url"; then
+                indexed=1
                 break
               fi
-              sleep 2
+              sleep 3
             done
-            sleep 10
+            if [[ "$indexed" != 1 ]]; then
+              echo "::error::Timed out waiting for $crate $VERSION to appear in $index_url"
+              exit 1
+            fi
           done
 
   build-binaries:

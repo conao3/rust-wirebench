@@ -1,5 +1,5 @@
 {
-  description = "cargo-wirebench - Miniature real Linux 7.x network & fault-injection lab inside cargo test";
+  description = "wirebench - Miniature real Linux 7.x network and fault-injection lab inside cargo test";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
@@ -30,7 +30,6 @@
           ];
           targets = [
             "aarch64-unknown-linux-musl"
-            "aarch64-unknown-linux-gnu"
           ];
         };
       in
