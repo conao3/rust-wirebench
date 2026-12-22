@@ -12,7 +12,8 @@ keywords = ["testing", "networking", "chaos", "linux", "unkernel"]
 categories = ["development-tools::testing", "network-programming", "virtualization"]
 
 [dependencies]
-anyhow = "1"
-serde = { version = "1", features = ["derive"] }
+anyhow.workspace = true
+unkernel-rs.workspace = true
+
+[dev-dependencies]
 tempfile = "3"
-unkernel-rs = "0.13.0"

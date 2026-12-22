@@ -1,4 +1,4 @@
-//! `wirebench` — A miniature real Linux 7.x TCP/IP network & fault-injection lab inside `cargo test`.
+//! `wirebench`: A miniature real Linux 7.x TCP/IP network & fault-injection lab inside `cargo test`.
 //!
 //! Powered by [`unkernel_rs`] (`wasmtime` + unmodified Linux 7.x kernel), `wirebench` boots multiple
 //! real Linux nodes (clients, servers, L3 routers) in-process with zero `sudo`, zero Docker, and

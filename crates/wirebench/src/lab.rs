@@ -572,7 +572,7 @@ fn configure_guest_network(
     }
 
     if res.stdout_lossy().contains("WIREBENCH_MAC_OK") {
-        // Guest kernel accepted the logical MAC directly — zero MAC rewriting needed!
+        // Guest kernel accepted the logical MAC directly: zero MAC rewriting needed!
         fabric.set_endpoint_wire_mac(ep_id, mac);
     }
     Ok(())
@@ -593,7 +593,7 @@ impl Lab {
         LabBuilder::new()
     }
 
-    /// Retrieve a node by name (panics with available names if not found — ergonomic for tests).
+    /// Retrieve a node by name (panics with available names if not found - ergonomic for tests).
     pub fn node(&self, name: &str) -> &Node {
         self.nodes.get(name).unwrap_or_else(|| {
             let names: Vec<&str> = self.nodes.keys().map(String::as_str).collect();

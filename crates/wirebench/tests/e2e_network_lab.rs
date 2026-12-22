@@ -326,7 +326,7 @@ fn e2e_three_node_linux_router_and_stateful_nat() {
     let (server_bin, client_bin) = build_example_binaries();
 
     // Client (10.10.0.2/24) --[lan]-- Linux Router (10.10.0.1 + 10.20.0.1) --[wan+NAT]-- Server (10.20.0.2/24)
-    // Notice: Server has NO route to 10.10.0.0/24 — communication only works because SNAT rewrites src IP to 10.20.0.1!
+    // Notice: Server has NO route to 10.10.0.0/24: communication only works because SNAT rewrites src IP to 10.20.0.1!
     let lab = Lab::builder()
         .seed(777)
         .snapshot_cache(true)

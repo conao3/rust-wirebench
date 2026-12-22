@@ -157,7 +157,7 @@ pub fn acquire_base_snapshot(
                 ));
             }
             Err(_) => {
-                // Corrupt or stale snapshot — rebuild cleanly below
+                // Corrupt or stale snapshot: rebuild cleanly below
                 let _ = fs::remove_file(&path);
             }
         }

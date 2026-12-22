@@ -16,9 +16,9 @@ name = "cargo-wirebench"
 path = "src/main.rs"
 
 [dependencies]
-anyhow = "1"
+anyhow.workspace = true
 clap = { version = "4.6", features = ["derive"] }
-unkernel-rs = "0.13.0"
+unkernel-rs.workspace = true
 wirebench = { version = "0.1.3", path = "../wirebench" }
 
 [package.metadata.binstall]
