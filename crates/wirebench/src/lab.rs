@@ -266,6 +266,9 @@ impl LabBuilder {
         if self.memory_mib == 0 || self.cpus == 0 {
             bail!("LabBuilder requires nonzero guest memory and CPU count");
         }
+        if self.nodes.len() > 0xff_ffff {
+            bail!("LabBuilder supports at most {} nodes", 0xff_ffff);
+        }
 
         let mut endpoints = HashSet::new();
         let mut mac_owners = HashMap::new();
@@ -441,7 +444,11 @@ impl LabBuilder {
                 };
 
                 let t_net = Instant::now();
-                configure_guest_network(&vm, &fab, ep_id, &spec, mac, &hosts_base)?;
+                if let Err(err) = configure_guest_network(&vm, &fab, ep_id, &spec, mac, &hosts_base)
+                {
+                    vm.shutdown();
+                    return Err(err);
+                }
                 let net_ms = t_net.elapsed().as_millis() as u64;
 
                 let ips: Vec<Ipv4Addr> = spec.ips.iter().map(|s| s.ip).collect();
@@ -485,6 +492,9 @@ impl LabBuilder {
         }
         if let Some(error) = boot_error {
             fabric.shutdown();
+            for node in nodes_map.values() {
+                node.vm.shutdown();
+            }
             return Err(error);
         }
 
@@ -555,7 +565,7 @@ fn configure_guest_network(
         script.push_str("sysctl -q -w net.ipv4.conf.all.send_redirects=0 2>/dev/null || true\n");
         script.push_str("sysctl -q -w net.ipv4.conf.eth0.send_redirects=0 2>/dev/null || true\n");
     }
-    script.push_str("mkdir -p /wirebench/bin /wirebench/mounts /tmp/wirebench\n");
+    script.push_str("mkdir -p /wirebench/mounts\n");
     script.push_str("cat > /etc/hosts\n");
 
     let mut opts = ExecOptions::shell(script);
@@ -750,11 +760,14 @@ impl Node {
             .ok_or_else(|| anyhow!("invalid binary filename {}", bin.host_path.display()))?;
 
         let mount_point = {
-            let mut dirs = self.mounted_dirs.lock().unwrap();
+            let mut dirs = self.mounted_dirs.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = dirs.get(&canon_parent) {
                 existing.clone()
             } else {
-                let mut idx_guard = self.next_mount_idx.lock().unwrap();
+                let mut idx_guard = self
+                    .next_mount_idx
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 let idx = *idx_guard;
                 *idx_guard += 1;
                 let guest_dir = format!("/wirebench/mounts/m{idx}");
@@ -887,9 +900,11 @@ fn shell_quote(value: &str) -> String {
 }
 
 fn allocate_mac(index: usize) -> [u8; 6] {
-    let hi = ((index + 1) >> 8) as u8;
-    let lo = ((index + 1) & 0xff) as u8;
-    [0x52, 0x54, 0x00, 0x10, hi, lo]
+    let id = (index as u64) + 1;
+    let b3 = ((id >> 16) & 0xff) as u8;
+    let b4 = ((id >> 8) & 0xff) as u8;
+    let b5 = (id & 0xff) as u8;
+    [0x52, 0x54, 0x10, b3, b4, b5]
 }
 
 fn parse_cidr(cidr: &str) -> Result<SubnetIp> {

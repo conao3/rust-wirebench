@@ -17,6 +17,7 @@ const TTY_PORT: u32 = 1022;
 const TTY_VERSION: u16 = 1;
 const TTY_MAX_PAYLOAD: usize = 65535;
 const OPENED_SIZE: usize = 14;
+const MAX_CAPTURE_BYTES: usize = 16 << 20;
 
 const FRAME_OPEN: u8 = 1;
 const FRAME_DATA: u8 = 2;
@@ -68,21 +69,121 @@ impl SpawnOptions {
     }
 }
 
+#[derive(Default)]
+struct BoundedStream {
+    buf: Vec<u8>,
+    dropped_prefix: u64,
+}
+
+impl BoundedStream {
+    fn append(&mut self, data: &[u8], cap: usize) {
+        if data.is_empty() || cap == 0 {
+            return;
+        }
+        if data.len() >= cap {
+            let dropped = (self.buf.len() + data.len() - cap) as u64;
+            self.buf.clear();
+            self.buf.extend_from_slice(&data[data.len() - cap..]);
+            self.dropped_prefix = self.dropped_prefix.saturating_add(dropped);
+            return;
+        }
+        let overflow = (self.buf.len() + data.len()).saturating_sub(cap);
+        if overflow > 0 {
+            self.buf.drain(..overflow);
+            self.dropped_prefix = self.dropped_prefix.saturating_add(overflow as u64);
+        }
+        self.buf.extend_from_slice(data);
+    }
+
+    fn scan_incremental(&self, needle: &[u8], scanned_abs: &mut u64) -> bool {
+        if needle.is_empty() {
+            *scanned_abs = self.dropped_prefix.saturating_add(self.buf.len() as u64);
+            return true;
+        }
+        let total = self.dropped_prefix.saturating_add(self.buf.len() as u64);
+        let rewind = (needle.len().saturating_sub(1)) as u64;
+        let start_abs = scanned_abs.saturating_sub(rewind).max(self.dropped_prefix);
+        let local_start = (start_abs - self.dropped_prefix) as usize;
+        if find_subslice(&self.buf[local_start..], needle).is_some() {
+            return true;
+        }
+        *scanned_abs = total;
+        false
+    }
+
+    fn to_lossy_string(&self) -> String {
+        String::from_utf8_lossy(&self.buf).into_owned()
+    }
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+#[derive(Clone, Copy)]
+enum StreamKind {
+    Stdout,
+    Stderr,
+}
+
+impl StreamKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Stdout => "stdout",
+            Self::Stderr => "stderr",
+        }
+    }
+}
+
 struct ProcessState {
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
+    stdout: BoundedStream,
+    stderr: BoundedStream,
     exited: bool,
     status: Option<ExitStatus>,
     error: Option<String>,
 }
 
 impl ProcessState {
+    fn stream(&self, kind: StreamKind) -> &BoundedStream {
+        match kind {
+            StreamKind::Stdout => &self.stdout,
+            StreamKind::Stderr => &self.stderr,
+        }
+    }
+
     fn exit_description(&self) -> String {
         if let Some(error) = &self.error {
             format!("kwtty error: {error}")
         } else {
             format!("exit status: {:?}", self.status)
         }
+    }
+}
+
+fn deadline_after(timeout: Duration) -> Option<Instant> {
+    Instant::now().checked_add(timeout)
+}
+
+fn decode_exit_payload(payload: &[u8]) -> std::result::Result<ExitStatus, String> {
+    if payload.len() < 2 {
+        return Err(format!(
+            "kwtty truncated EXIT frame ({} bytes)",
+            payload.len()
+        ));
+    }
+    match payload[0] {
+        0 => Ok(ExitStatus {
+            exit_code: Some(payload[1] as i32),
+            signal: None,
+        }),
+        1 => Ok(ExitStatus {
+            exit_code: None,
+            signal: Some(payload[1] as i32),
+        }),
+        other => Err(format!("kwtty unknown EXIT tag {other}")),
     }
 }
 
@@ -116,23 +217,23 @@ impl GuestProcess {
             &opts.env,
         )?;
         let open_frame = encode_frame(FRAME_OPEN, 0, &open_payload)?;
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = deadline_after(Duration::from_secs(10));
         let stream = vm
             .vsock_connect(TTY_PORT, Duration::from_secs(10))
             .map_err(|e| anyhow!("[{node_name}] kwtty vsock connect failed: {e}"))?;
         stream
-            .write_all_deadline(&open_frame, Some(deadline))
+            .write_all_deadline(&open_frame, deadline)
             .map_err(|e| anyhow!("[{node_name}] kwtty write OPEN failed: {e}"))?;
 
-        let pid = read_opened(&stream, Some(deadline))?;
+        let pid = read_opened(&stream, deadline, &node_name)?;
         // Close stdin immediately for non-interactive background services/clients
         let eof = encode_frame(FRAME_STDIN_EOF, 0, &[])?;
-        let _ = stream.write_all_deadline(&eof, Some(deadline));
+        let _ = stream.write_all_deadline(&eof, deadline);
 
         let shared = Arc::new((
             Mutex::new(ProcessState {
-                stdout: Vec::new(),
-                stderr: Vec::new(),
+                stdout: BoundedStream::default(),
+                stderr: BoundedStream::default(),
                 exited: false,
                 status: None,
                 error: None,
@@ -152,40 +253,22 @@ impl GuestProcess {
                     match read_frame(&reader_stream, None) {
                         Ok((ftype, flags, payload)) => {
                             let (lock, cv) = &*reader_shared;
-                            let mut st = lock.lock().unwrap();
+                            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
                             match ftype {
                                 FRAME_DATA => {
-                                    st.stdout.extend_from_slice(&payload);
+                                    st.stdout.append(&payload, MAX_CAPTURE_BYTES);
                                     cv.notify_all();
                                 }
                                 FRAME_STDERR => {
-                                    st.stderr.extend_from_slice(&payload);
+                                    st.stderr.append(&payload, MAX_CAPTURE_BYTES);
                                     cv.notify_all();
                                 }
                                 FRAME_EXIT => {
-                                    let status = if payload.len() >= 2 {
-                                        match payload[0] {
-                                            0 => ExitStatus {
-                                                exit_code: Some(payload[1] as i32),
-                                                signal: None,
-                                            },
-                                            1 => ExitStatus {
-                                                exit_code: None,
-                                                signal: Some(payload[1] as i32),
-                                            },
-                                            _ => ExitStatus {
-                                                exit_code: None,
-                                                signal: None,
-                                            },
-                                        }
-                                    } else {
-                                        ExitStatus {
-                                            exit_code: None,
-                                            signal: None,
-                                        }
-                                    };
+                                    match decode_exit_payload(&payload) {
+                                        Ok(status) => st.status = Some(status),
+                                        Err(err) => st.error = Some(err),
+                                    }
                                     st.exited = true;
-                                    st.status = Some(status);
                                     cv.notify_all();
                                     break;
                                 }
@@ -196,10 +279,13 @@ impl GuestProcess {
                                     break;
                                 }
                                 _ => {
+                                    st.error = Some(if (flags & 1) != 0 {
+                                        format!("kwtty unknown critical frame {ftype}")
+                                    } else {
+                                        format!("kwtty unknown frame {ftype}")
+                                    });
                                     if (flags & 1) != 0 {
                                         st.exited = true;
-                                        st.error =
-                                            Some(format!("kwtty unknown critical frame {ftype}"));
                                         cv.notify_all();
                                         break;
                                     }
@@ -208,7 +294,7 @@ impl GuestProcess {
                         }
                         Err(error) => {
                             let (lock, cv) = &*reader_shared;
-                            let mut st = lock.lock().unwrap();
+                            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
                             st.exited = true;
                             st.error = Some(format!("read failed before process exit: {error}"));
                             cv.notify_all();
@@ -237,66 +323,87 @@ impl GuestProcess {
         self.pid
     }
 
-    /// Snapshot of all captured stdout text so far.
+    /// Snapshot of captured stdout text so far (bounded to the most recent 16 MiB).
     pub fn stdout(&self) -> String {
         let (lock, _) = &*self.shared;
-        let st = lock.lock().unwrap();
-        String::from_utf8_lossy(&st.stdout).into_owned()
+        let st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        st.stdout.to_lossy_string()
     }
 
-    /// Snapshot of all captured stderr text so far.
+    /// Snapshot of captured stderr text so far (bounded to the most recent 16 MiB).
     pub fn stderr(&self) -> String {
         let (lock, _) = &*self.shared;
-        let st = lock.lock().unwrap();
-        String::from_utf8_lossy(&st.stderr).into_owned()
+        let st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        st.stderr.to_lossy_string()
     }
 
     /// Returns `true` if the guest process has not yet exited.
     pub fn is_running(&self) -> bool {
         let (lock, _) = &*self.shared;
-        !lock.lock().unwrap().exited
+        !lock.lock().unwrap_or_else(|e| e.into_inner()).exited
     }
 
-    /// Wait until `needle` appears in stdout (returns the full stdout snapshot once matched).
+    /// Wait until `needle` appears in stdout (returns the captured stdout snapshot once matched).
     pub fn wait_for_stdout(&self, needle: &str, timeout: Duration) -> Result<String> {
-        self.wait_for_stdout_match(|s| s.contains(needle), needle, timeout)
+        self.wait_for_stream_needle(StreamKind::Stdout, needle, timeout)
     }
 
-    /// Wait until `needle` appears in stderr (returns the full stderr snapshot once matched).
+    /// Wait until `needle` appears in stderr (returns the captured stderr snapshot once matched).
     pub fn wait_for_stderr(&self, needle: &str, timeout: Duration) -> Result<String> {
-        let deadline = Instant::now() + timeout;
+        self.wait_for_stream_needle(StreamKind::Stderr, needle, timeout)
+    }
+
+    fn wait_for_stream_needle(
+        &self,
+        kind: StreamKind,
+        needle: &str,
+        timeout: Duration,
+    ) -> Result<String> {
+        let deadline = deadline_after(timeout);
+        let needle_bytes = needle.as_bytes();
+        let mut scanned_abs = 0u64;
         let (lock, cv) = &*self.shared;
-        let mut st = lock.lock().unwrap();
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            let text = String::from_utf8_lossy(&st.stderr);
-            if text.contains(needle) {
-                return Ok(text.into_owned());
+            if st
+                .stream(kind)
+                .scan_incremental(needle_bytes, &mut scanned_abs)
+            {
+                return Ok(st.stream(kind).to_lossy_string());
             }
             if st.exited {
                 bail!(
-                    "[{}:{}] process ended ({}) before stderr matched {:?}\nstdout:\n{}\nstderr:\n{}",
+                    "[{}:{}] process ended ({}) before {} matched {:?}\nstdout:\n{}\nstderr:\n{}",
                     self.node_name,
                     self.program,
                     st.exit_description(),
+                    kind.label(),
                     needle,
-                    String::from_utf8_lossy(&st.stdout),
-                    text,
+                    st.stdout.to_lossy_string(),
+                    st.stderr.to_lossy_string(),
                 );
             }
-            let now = Instant::now();
-            if now >= deadline {
-                bail!(
-                    "[{}:{}] timed out after {:?} waiting for stderr {:?}\nstdout:\n{}\nstderr:\n{}",
-                    self.node_name,
-                    self.program,
-                    timeout,
-                    needle,
-                    String::from_utf8_lossy(&st.stdout),
-                    text,
-                );
-            }
-            let (next, _) = cv.wait_timeout(st, deadline - now).unwrap();
-            st = next;
+            st = match deadline {
+                Some(dl) => {
+                    let now = Instant::now();
+                    if now >= dl {
+                        bail!(
+                            "[{}:{}] timed out after {:?} waiting for {} {:?}\nstdout:\n{}\nstderr:\n{}",
+                            self.node_name,
+                            self.program,
+                            timeout,
+                            kind.label(),
+                            needle,
+                            st.stdout.to_lossy_string(),
+                            st.stderr.to_lossy_string(),
+                        );
+                    }
+                    cv.wait_timeout(st, dl.saturating_duration_since(now))
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0
+                }
+                None => cv.wait(st).unwrap_or_else(|e| e.into_inner()),
+            };
         }
     }
 
@@ -307,11 +414,11 @@ impl GuestProcess {
         description: &str,
         timeout: Duration,
     ) -> Result<String> {
-        let deadline = Instant::now() + timeout;
+        let deadline = deadline_after(timeout);
         let (lock, cv) = &*self.shared;
-        let mut st = lock.lock().unwrap();
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            let text = String::from_utf8_lossy(&st.stdout);
+            let text = String::from_utf8_lossy(&st.stdout.buf);
             if predicate(&text) {
                 return Ok(text.into_owned());
             }
@@ -323,32 +430,38 @@ impl GuestProcess {
                     st.exit_description(),
                     description,
                     text,
-                    String::from_utf8_lossy(&st.stderr),
+                    st.stderr.to_lossy_string(),
                 );
             }
-            let now = Instant::now();
-            if now >= deadline {
-                bail!(
-                    "[{}:{}] timed out after {:?} waiting for stdout {:?}\nstdout:\n{}\nstderr:\n{}",
-                    self.node_name,
-                    self.program,
-                    timeout,
-                    description,
-                    text,
-                    String::from_utf8_lossy(&st.stderr),
-                );
-            }
-            let (next, _) = cv.wait_timeout(st, deadline - now).unwrap();
-            st = next;
+            st = match deadline {
+                Some(dl) => {
+                    let now = Instant::now();
+                    if now >= dl {
+                        bail!(
+                            "[{}:{}] timed out after {:?} waiting for stdout {:?}\nstdout:\n{}\nstderr:\n{}",
+                            self.node_name,
+                            self.program,
+                            timeout,
+                            description,
+                            text,
+                            st.stderr.to_lossy_string(),
+                        );
+                    }
+                    cv.wait_timeout(st, dl.saturating_duration_since(now))
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0
+                }
+                None => cv.wait(st).unwrap_or_else(|e| e.into_inner()),
+            };
         }
     }
 
     /// Send a POSIX signal name (e.g., `"TERM"`, `"INT"`, `"KILL"`) to the guest process.
     pub fn send_signal(&self, sig: &str) -> Result<()> {
         let frame = encode_frame(FRAME_SIGNAL, 1, sig.as_bytes())?;
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = deadline_after(Duration::from_secs(2));
         self.stream
-            .write_all_deadline(&frame, Some(deadline))
+            .write_all_deadline(&frame, deadline)
             .map_err(|e| {
                 anyhow!(
                     "[{}:{}] send signal {sig} failed: {e}",
@@ -366,21 +479,27 @@ impl GuestProcess {
 
     /// Wait for the process to exit within `timeout`.
     pub fn wait(&self, timeout: Duration) -> Result<ExitStatus> {
-        let deadline = Instant::now() + timeout;
+        let deadline = deadline_after(timeout);
         let (lock, cv) = &*self.shared;
-        let mut st = lock.lock().unwrap();
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
         while !st.exited {
-            let now = Instant::now();
-            if now >= deadline {
-                bail!(
-                    "[{}:{}] timed out after {:?} waiting for process exit",
-                    self.node_name,
-                    self.program,
-                    timeout
-                );
-            }
-            let (next, _) = cv.wait_timeout(st, deadline - now).unwrap();
-            st = next;
+            st = match deadline {
+                Some(dl) => {
+                    let now = Instant::now();
+                    if now >= dl {
+                        bail!(
+                            "[{}:{}] timed out after {:?} waiting for process exit",
+                            self.node_name,
+                            self.program,
+                            timeout
+                        );
+                    }
+                    cv.wait_timeout(st, dl.saturating_duration_since(now))
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0
+                }
+                None => cv.wait(st).unwrap_or_else(|e| e.into_inner()),
+            };
         }
         if let Some(err) = &st.error {
             bail!("[{}:{}] kwtty error: {err}", self.node_name, self.program);
@@ -401,7 +520,7 @@ impl Drop for GuestProcess {
         self.stream.reset();
         {
             let (lock, cv) = &*self.shared;
-            let mut st = lock.lock().unwrap();
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
             st.exited = true;
             cv.notify_all();
         }
@@ -486,28 +605,34 @@ fn read_frame(stream: &VsockStream, deadline: Option<Instant>) -> io::Result<(u8
     Ok((hdr[0], hdr[1], payload))
 }
 
-fn read_opened(stream: &VsockStream, deadline: Option<Instant>) -> Result<u32> {
+fn read_opened(stream: &VsockStream, deadline: Option<Instant>, node_name: &str) -> Result<u32> {
     loop {
         let (ftype, flags, payload) = read_frame(stream, deadline)
-            .map_err(|e| anyhow!("kwtty failed reading OPENED: {e}"))?;
+            .map_err(|e| anyhow!("[{node_name}] kwtty failed reading OPENED: {e}"))?;
         match ftype {
             FRAME_OPEN => {
                 if payload.len() < OPENED_SIZE {
-                    bail!("kwtty short OPENED frame ({} bytes)", payload.len());
+                    bail!(
+                        "[{node_name}] kwtty short OPENED frame ({} bytes)",
+                        payload.len()
+                    );
                 }
                 let ver = u16::from_le_bytes([payload[0], payload[1]]);
                 if ver != TTY_VERSION {
-                    bail!("kwtty unsupported version {ver}");
+                    bail!("[{node_name}] kwtty unsupported version {ver}");
                 }
                 let pid = u32::from_le_bytes([payload[6], payload[7], payload[8], payload[9]]);
                 return Ok(pid);
             }
             FRAME_ERROR => {
-                bail!("kwtty error: {}", String::from_utf8_lossy(&payload));
+                bail!(
+                    "[{node_name}] kwtty error: {}",
+                    String::from_utf8_lossy(&payload)
+                );
             }
             _ => {
                 if ftype == FRAME_DATA || ftype == FRAME_EXIT || (flags & 1) != 0 {
-                    bail!("kwtty unexpected frame {ftype} before OPENED");
+                    bail!("[{node_name}] kwtty unexpected frame {ftype} before OPENED");
                 }
             }
         }

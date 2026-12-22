@@ -9,8 +9,9 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow};
 use unkernel_rs::{
@@ -23,6 +24,17 @@ const SNAPSHOT_SCHEMA: &str = "wirebench-v2-uk0.13";
 
 /// Boot-time MAC programmed into `eth0` inside the cached base snapshot.
 pub const SNAPSHOT_BASE_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x00, 0x00, 0x01];
+
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Resolve the directory on disk holding cached `wirebench` `.ukram` base snapshots.
+pub fn snapshot_dir(cache_dir: Option<&Path>) -> PathBuf {
+    cache_dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(default_cache_dir)
+        .join("wirebench")
+        .join("snapshots")
+}
 
 /// Key identifying a cached base snapshot configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -46,13 +58,21 @@ impl SnapshotKey {
     }
 
     pub fn path(&self) -> PathBuf {
-        let base = self
-            .cache_dir
-            .clone()
-            .unwrap_or_else(default_cache_dir)
-            .join("wirebench")
-            .join("snapshots");
-        base.join(self.filename())
+        snapshot_dir(self.cache_dir.as_deref()).join(self.filename())
+    }
+
+    pub(crate) fn resolved_cache_dir(&self) -> PathBuf {
+        self.cache_dir.clone().unwrap_or_else(default_cache_dir)
+    }
+
+    pub(crate) fn normalized(&self) -> Self {
+        Self {
+            distro: self.distro.clone(),
+            memory_mib: self.memory_mib,
+            cpus: self.cpus,
+            unkernel_version: self.unkernel_version.clone(),
+            cache_dir: Some(self.resolved_cache_dir()),
+        }
     }
 }
 
@@ -73,9 +93,20 @@ pub enum SnapshotOrigin {
 }
 
 static MEM_CACHE: OnceLock<Mutex<HashMap<SnapshotKey, Arc<RamSnapshot>>>> = OnceLock::new();
+static BUILD_LOCKS: OnceLock<Mutex<HashMap<SnapshotKey, Arc<Mutex<()>>>>> = OnceLock::new();
 
 fn mem_cache() -> &'static Mutex<HashMap<SnapshotKey, Arc<RamSnapshot>>> {
     MEM_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn snapshot_build_lock(norm_key: &SnapshotKey) -> Arc<Mutex<()>> {
+    let locks = BUILD_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = locks.lock().unwrap_or_else(|e| e.into_inner());
+    Arc::clone(
+        guard
+            .entry(norm_key.clone())
+            .or_insert_with(|| Arc::new(Mutex::new(()))),
+    )
 }
 
 /// Dummy `NetDevice` used strictly during base-snapshot creation so the Linux kernel initializes
@@ -100,6 +131,37 @@ impl NetDevice for BootstrapNetDevice {
     fn shutdown(&self) {}
 }
 
+struct VmShutdownGuard(Vm);
+
+impl Drop for VmShutdownGuard {
+    fn drop(&mut self) {
+        self.0.shutdown();
+    }
+}
+
+struct TempFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
 /// Obtain a cached base [`RamSnapshot`] (with `eth0` initialized and idle) for fast node restores.
 pub fn acquire_base_snapshot(
     distro: &str,
@@ -117,10 +179,17 @@ pub fn acquire_base_snapshot(
         unkernel_version: DEFAULT_UNKERNEL_VERSION.to_string(),
         cache_dir: cache_dir.map(Path::to_path_buf),
     };
-    let path = key.path();
+    let norm_key = key.normalized();
+    let path = norm_key.path();
 
-    // 1. Process-local in-memory cache (0 ms!)
-    if !rebuild && let Some(snap) = mem_cache().lock().unwrap().get(&key).cloned() {
+    // 1. Fast path: process-local in-memory cache (0 ms)
+    if !rebuild
+        && let Some(snap) = mem_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&norm_key)
+            .cloned()
+    {
         return Ok((
             snap,
             SnapshotAcquireInfo {
@@ -132,20 +201,45 @@ pub fn acquire_base_snapshot(
         ));
     }
 
-    let preload_cfg = make_base_vm_config(&key, offline);
+    // Serialize base-snapshot loading/building per normalized SnapshotKey across threads.
+    let build_lock = snapshot_build_lock(&norm_key);
+    let _build_guard = build_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+    if !rebuild
+        && let Some(snap) = mem_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&norm_key)
+            .cloned()
+    {
+        return Ok((
+            snap,
+            SnapshotAcquireInfo {
+                origin: SnapshotOrigin::MemoryCache,
+                elapsed_ms: t0.elapsed().as_millis() as u64,
+                path,
+                compressed_bytes: None,
+            },
+        ));
+    }
+
+    let preload_cfg = make_base_vm_config(&norm_key, offline);
     Vm::preload(&preload_cfg).map_err(|e| anyhow!("preload unkernel artifacts: {e}"))?;
     let offline_cfg = VmConfig {
         offline: true,
         ..preload_cfg
     };
 
-    // 2. Disk `.ukram` cache (~15-30 ms load, skips Linux boot across cargo test runs!)
+    // 2. Disk `.ukram` cache (~15-30 ms load, skips Linux boot across cargo test runs)
     if !rebuild && path.is_file() {
         match RamSnapshot::load_with_config(&path, &offline_cfg) {
             Ok(snap) => {
                 let size = fs::metadata(&path).ok().map(|m| m.len());
                 let arc = Arc::new(snap);
-                mem_cache().lock().unwrap().insert(key, Arc::clone(&arc));
+                mem_cache()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(norm_key, Arc::clone(&arc));
                 return Ok((
                     arc,
                     SnapshotAcquireInfo {
@@ -156,8 +250,12 @@ pub fn acquire_base_snapshot(
                     },
                 ));
             }
-            Err(_) => {
-                // Corrupt or stale snapshot: rebuild cleanly below
+            Err(err) => {
+                // Corrupt or stale snapshot: log diagnostic and rebuild cleanly below.
+                eprintln!(
+                    "[wirebench] discarding unreadable snapshot {}: {err}",
+                    path.display()
+                );
                 let _ = fs::remove_file(&path);
             }
         }
@@ -169,22 +267,22 @@ pub fn acquire_base_snapshot(
         Ok(Arc::new(BootstrapNetDevice))
     }));
 
-    let vm = Vm::boot(boot_cfg).map_err(|e| anyhow!("cold boot base VM for snapshot: {e}"))?;
+    let vm = VmShutdownGuard(
+        Vm::boot(boot_cfg).map_err(|e| anyhow!("cold boot base VM for snapshot: {e}"))?,
+    );
 
     // Bring loopback up and leave eth0 down/clean so every restored node starts identically.
     let mut prep = ExecOptions::shell(
         "ip link set lo up 2>/dev/null || true; \
          ip link set eth0 down 2>/dev/null || true; \
-         ip addr flush dev eth0 2>/dev/null || true; \
-         mkdir -p /wirebench/bin /tmp/wirebench",
+         ip addr flush dev eth0 2>/dev/null || true",
     );
     prep.user = Some("root".to_string());
     prep.timeout_ms = Some(10_000);
-    let prep_res = vm
-        .exec(&prep)
-        .map_err(|e| anyhow!("prepare base VM before snapshot: {e}"))?;
+    let prep_res =
+        vm.0.exec(&prep)
+            .map_err(|e| anyhow!("prepare base VM before snapshot: {e}"))?;
     if prep_res.exit_code != Some(0) {
-        vm.shutdown();
         anyhow::bail!(
             "base VM prep failed (exit={:?}): {}",
             prep_res.exit_code,
@@ -192,15 +290,27 @@ pub fn acquire_base_snapshot(
         );
     }
 
-    let snap = vm
-        .ram_snapshot()
-        .map_err(|e| anyhow!("capture base VM RAM snapshot: {e}"))?;
-    vm.shutdown();
+    let snap =
+        vm.0.ram_snapshot()
+            .map_err(|e| anyhow!("capture base VM RAM snapshot: {e}"))?;
+    drop(vm);
 
-    // Save atomically via PID-scoped temp file + rename so concurrent test processes never race.
-    let saved_bytes = save_atomic(&snap, &path).ok();
+    // Save atomically via temp file + rename so concurrent test processes never race.
+    let saved_bytes = match save_atomic(&snap, &path) {
+        Ok(size) => Some(size),
+        Err(err) => {
+            eprintln!(
+                "[wirebench] warning: failed to save base snapshot {}: {err}",
+                path.display()
+            );
+            None
+        }
+    };
     let arc = Arc::new(snap);
-    mem_cache().lock().unwrap().insert(key, Arc::clone(&arc));
+    mem_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(norm_key, Arc::clone(&arc));
 
     Ok((
         arc,
@@ -213,22 +323,34 @@ pub fn acquire_base_snapshot(
     ))
 }
 
-/// Remove all cached `wirebench` `.ukram` snapshots from disk and memory.
+pub(crate) fn is_snapshot_cache_artifact(file_name: &str) -> bool {
+    file_name.ends_with(".ukram") || file_name.contains(".ukram.tmp.")
+}
+
+/// Remove all cached `wirebench` `.ukram` snapshots (and any stale `.ukram.tmp.*` files)
+/// from disk and memory.
 pub fn clear_snapshot_cache(cache_dir: Option<&Path>) -> Result<usize> {
-    mem_cache().lock().unwrap().clear();
-    let dir = cache_dir
-        .map(Path::to_path_buf)
-        .unwrap_or_else(default_cache_dir)
-        .join("wirebench")
-        .join("snapshots");
+    {
+        let mut cache = mem_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(target) = cache_dir {
+            cache.retain(|k, _| k.resolved_cache_dir() != target);
+        } else {
+            cache.clear();
+        }
+    }
+    let dir = snapshot_dir(cache_dir);
     if !dir.exists() {
         return Ok(0);
     }
     let mut removed = 0usize;
     for entry in fs::read_dir(&dir).with_context(|| format!("read {}", dir.display()))? {
         let entry = entry?;
-        if entry.path().extension().and_then(|s| s.to_str()) == Some("ukram") {
-            let _ = fs::remove_file(entry.path());
+        let path = entry.path();
+        let is_artifact = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(is_snapshot_cache_artifact);
+        if is_artifact && fs::remove_file(&path).is_ok() {
             removed += 1;
         }
     }
@@ -240,7 +362,7 @@ pub fn make_base_vm_config(key: &SnapshotKey, offline: bool) -> VmConfig {
         memory_mib: key.memory_mib,
         cpus: key.cpus,
         distro: Some(key.distro.clone()),
-        cache_dir: key.cache_dir.clone(),
+        cache_dir: Some(key.resolved_cache_dir()),
         unkernel_version: key.unkernel_version.clone(),
         offline,
         vm_timeout: Some(Duration::from_secs(120)),
@@ -252,19 +374,24 @@ fn save_atomic(snap: &RamSnapshot, path: &Path) -> Result<u64> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
     let tmp = path.with_extension(format!(
-        "ukram.tmp.{}.{}",
+        "ukram.tmp.{}.{}.{}",
         std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
+        nanos,
+        seq
     ));
+    let mut guard = TempFileGuard::new(tmp.clone());
     snap.save(&tmp)
         .map_err(|e| anyhow!("save RAM snapshot to {}: {e}", tmp.display()))?;
     let size = fs::metadata(&tmp)?.len();
     fs::rename(&tmp, path)
         .with_context(|| format!("rename {} -> {}", tmp.display(), path.display()))?;
+    guard.disarm();
     Ok(size)
 }
 
