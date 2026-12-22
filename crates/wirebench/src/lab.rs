@@ -270,6 +270,10 @@ impl LabBuilder {
         let mut endpoints = HashSet::new();
         let mut mac_owners = HashMap::new();
         for (idx, spec) in self.nodes.iter().enumerate() {
+            validate_hostname_token("node name", &spec.name)?;
+            for (_, hostname) in &spec.extra_hosts {
+                validate_hostname_token("extra_hosts hostname", hostname)?;
+            }
             if !endpoints.insert(spec.name.as_str()) {
                 bail!("duplicate endpoint name {:?}", spec.name);
             }
@@ -798,15 +802,42 @@ impl Node {
 
     /// Write raw bytes to a file inside the guest Linux filesystem (with octal mode, e.g. `0o755`).
     pub fn upload_file(&self, guest_path: &str, bytes: &[u8], mode: u32) -> Result<()> {
+        if guest_path.is_empty() || guest_path.contains('\0') {
+            bail!(
+                "[{}] upload_file requires a non-empty guest path",
+                self.name
+            );
+        }
         let parent = Path::new(guest_path)
             .parent()
             .and_then(|p| p.to_str())
-            .unwrap_or("/");
-        let cmd = format!(
-            "mkdir -p '{parent}' && cat > '{guest_path}' && chmod {:o} '{guest_path}'",
-            mode
+            .unwrap_or("");
+        let mode_octal = format!("{:o}", mode & 0o7777);
+        let script = concat!(
+            "set -e\n",
+            "case \"$1\" in\n",
+            "  \"\") ;;\n",
+            "  -*) mkdir -p \"./$1\" ;;\n",
+            "  *) mkdir -p \"$1\" ;;\n",
+            "esac\n",
+            "case \"$2\" in\n",
+            "  -*) target=\"./$2\" ;;\n",
+            "  *) target=\"$2\" ;;\n",
+            "esac\n",
+            "cat > \"$target\"\n",
+            "chmod \"$3\" \"$target\"\n",
         );
-        let mut opts = ExecOptions::shell(cmd);
+        let mut opts = ExecOptions::new(
+            "sh",
+            [
+                "-c",
+                script,
+                "wirebench-upload",
+                parent,
+                guest_path,
+                &mode_octal,
+            ],
+        );
         opts.user = Some("root".to_string());
         opts.stdin = Some(bytes.to_vec());
         opts.timeout_ms = Some(15_000);
@@ -823,8 +854,32 @@ impl Node {
 
     /// Convenience helper to run BusyBox `ping` inside the guest Linux VM.
     pub fn ping(&self, target: &str, count: u32, timeout_secs: u32) -> Result<ExecResult> {
-        self.exec(&format!("ping -c {count} -W {timeout_secs} {target}"))
+        if target.is_empty() || target.contains('\0') {
+            bail!("[{}] ping requires a non-empty target", self.name);
+        }
+        let count_str = count.to_string();
+        let timeout_str = timeout_secs.to_string();
+        let mut opts =
+            ExecOptions::new("ping", ["-c", &count_str, "-W", &timeout_str, "--", target]);
+        opts.user = Some("root".to_string());
+        let budget_ms = (count as u64)
+            .saturating_mul((timeout_secs.max(1)) as u64)
+            .saturating_mul(1_000)
+            .saturating_add(5_000)
+            .max(30_000);
+        opts.timeout_ms = Some(budget_ms);
+        self.exec_options(&opts)
     }
+}
+
+fn validate_hostname_token(kind: &str, value: &str) -> Result<()> {
+    if value.is_empty() {
+        bail!("{kind} cannot be empty");
+    }
+    if value.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        bail!("invalid {kind} {value:?}: must not contain whitespace or control characters");
+    }
+    Ok(())
 }
 
 fn shell_quote(value: &str) -> String {
@@ -909,6 +964,25 @@ mod tests {
             (
                 Lab::builder().node("client", |n| n.mac([0xff; 6])),
                 "requires a nonzero unicast MAC",
+            ),
+            (Lab::builder().node("", |n| n), "node name cannot be empty"),
+            (
+                Lab::builder().node("bad name", |n| n),
+                "must not contain whitespace or control characters",
+            ),
+            (
+                Lab::builder().node("bad\nnode", |n| n),
+                "must not contain whitespace or control characters",
+            ),
+            (
+                Lab::builder().node("client", |n| {
+                    n.host_entry("10.0.0.9", "api\n127.0.0.1 evil")
+                }),
+                "extra_hosts hostname",
+            ),
+            (
+                Lab::builder().node("client", |n| n.host_entry("10.0.0.9", "")),
+                "extra_hosts hostname cannot be empty",
             ),
         ] {
             let err = builder.validate().unwrap_err();
