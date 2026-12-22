@@ -83,11 +83,8 @@ async fn main() {
                 break;
             }
 
-            let read_res = tokio::time::timeout(
-                Duration::from_millis(io_timeout_ms),
-                lines.next_line(),
-            )
-            .await;
+            let read_res =
+                tokio::time::timeout(Duration::from_millis(io_timeout_ms), lines.next_line()).await;
             match read_res {
                 Ok(Ok(Some(line))) => {
                     let rtt_ms = t0.elapsed().as_millis();
