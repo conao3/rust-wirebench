@@ -1004,4 +1004,23 @@ mod tests {
             assert!(err.to_string().contains(expected), "{err}");
         }
     }
+
+    #[test]
+    fn shell_quote_allocate_mac_24bit_and_parse_cidr_boundaries() {
+        assert_eq!(shell_quote("plain"), "'plain'");
+        assert_eq!(shell_quote("a'b c"), r"'a'\''b c'");
+
+        assert_eq!(allocate_mac(0), [0x52, 0x54, 0x10, 0x00, 0x00, 0x01]);
+        assert_eq!(allocate_mac(255), [0x52, 0x54, 0x10, 0x00, 0x01, 0x00]);
+        assert_eq!(allocate_mac(65_535), [0x52, 0x54, 0x10, 0x01, 0x00, 0x00]);
+        assert_ne!(allocate_mac(0), allocate_mac(65_536));
+
+        let c0 = parse_cidr("0.0.0.0/0").unwrap();
+        assert_eq!(c0.prefix_len, 0);
+        let c32 = parse_cidr("192.0.2.9/32").unwrap();
+        assert_eq!(c32.ip, Ipv4Addr::new(192, 0, 2, 9));
+        assert_eq!(c32.prefix_len, 32);
+        assert!(parse_cidr("192.0.2.9/33").is_err());
+        assert!(parse_cidr("192.0.2.9").is_err());
+    }
 }

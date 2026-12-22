@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use wirebench::{CableStats, Direction, GuestBinary, Lab, PacketAction};
+use wirebench::{CableStats, Direction, GuestBinary, Lab, PacketAction, SnapshotOrigin};
 
 fn example_manifest_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -424,8 +424,8 @@ fn e2e_three_node_linux_router_and_stateful_nat() {
         .wait_for_stdout("RECONNECTED count=2", Duration::from_secs(10))
         .expect("client should automatically establish a new NAT-mapped TCP session");
     assert!(
-        nat.dropped_unmapped() > 0 || !nat.entries().is_empty(),
-        "expected new NAT mapping after reconnect"
+        !nat.entries().is_empty(),
+        "expected active NAT mapping after reconnect"
     );
 
     // 4. Cut WAN cable only -> client can still ping router (LAN), proving true L2 segment isolation!
@@ -513,6 +513,12 @@ fn e2e_snapshot_cache_vs_cold_boot_benchmark() {
     eprintln!("  warm_snapshot_1:  {warm1:?}");
     eprintln!("  warm_snapshot_2:  {warm2:?}");
 
+    assert!(warm2.used_snapshot, "expected warm2 to use base snapshot");
+    assert_eq!(
+        warm2.snapshot_origin,
+        Some(SnapshotOrigin::MemoryCache),
+        "expected second warm restore in same process to hit MemoryCache"
+    );
     assert!(
         warm2.total_ms < cold.total_ms,
         "expected warm RamSnapshot restore ({}ms) to be faster than cold boot ({}ms)",
@@ -618,4 +624,15 @@ fn e2e_guest_process_streams_keep_stdout_stderr_and_status_separate() {
     let status = process.wait(timeout).unwrap();
     assert_eq!(status.exit_code, Some(7));
     assert_eq!(status.signal, None);
+
+    let guest = lab.node("guest");
+    assert!(guest.upload_file("", b"x", 0o644).is_err());
+    let tricky_path = "/tmp/wirebench space/quote's file.txt";
+    guest
+        .upload_file(tricky_path, b"payload-ok\n", 0o640)
+        .expect("upload path containing spaces and single quote");
+    let check = guest
+        .exec(r#"cat "/tmp/wirebench space/quote's file.txt""#)
+        .expect("read uploaded file");
+    assert_eq!(check.stdout_lossy(), "payload-ok\n");
 }

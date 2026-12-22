@@ -406,3 +406,63 @@ fn sanitize(s: &str) -> String {
         })
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_key_normalizes_default_cache_dir_and_sanitizes_filename() {
+        let k_none = SnapshotKey {
+            distro: "alpine/edge:test".to_string(),
+            memory_mib: 128,
+            cpus: 1,
+            unkernel_version: "0.13.0+custom".to_string(),
+            cache_dir: None,
+        };
+        let k_some = SnapshotKey {
+            cache_dir: Some(default_cache_dir()),
+            ..k_none.clone()
+        };
+        assert_eq!(k_none.normalized(), k_some.normalized());
+        assert_eq!(k_none.path(), k_some.path());
+        assert_eq!(
+            k_none.filename(),
+            format!("{SNAPSHOT_SCHEMA}-0.13.0_custom-alpine_edge_test-mem128-cpu1.ukram")
+        );
+    }
+
+    #[test]
+    fn clear_snapshot_cache_removes_ukram_and_tmp_artifacts_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = snapshot_dir(Some(tmp.path()));
+        fs::create_dir_all(&dir).unwrap();
+
+        let snap_a = dir.join("a.ukram");
+        let snap_tmp = dir.join("a.ukram.tmp.1234.99.0");
+        let keep_txt = dir.join("notes.txt");
+        fs::write(&snap_a, b"snap").unwrap();
+        fs::write(&snap_tmp, b"partial").unwrap();
+        fs::write(&keep_txt, b"keep").unwrap();
+
+        let removed = clear_snapshot_cache(Some(tmp.path())).unwrap();
+        assert_eq!(removed, 2);
+        assert!(!snap_a.exists());
+        assert!(!snap_tmp.exists());
+        assert!(keep_txt.exists());
+        assert_eq!(clear_snapshot_cache(Some(tmp.path())).unwrap(), 0);
+
+        // TempFileGuard removes armed files on drop and preserves disarmed ones
+        let armed_path = dir.join("armed.ukram.tmp.1.1.1");
+        fs::write(&armed_path, b"x").unwrap();
+        drop(TempFileGuard::new(armed_path.clone()));
+        assert!(!armed_path.exists());
+
+        let disarmed_path = dir.join("disarmed.ukram.tmp.1.1.2");
+        fs::write(&disarmed_path, b"y").unwrap();
+        let mut g = TempFileGuard::new(disarmed_path.clone());
+        g.disarm();
+        drop(g);
+        assert!(disarmed_path.exists());
+    }
+}

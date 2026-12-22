@@ -638,3 +638,121 @@ fn read_opened(stream: &VsockStream, deadline: Option<Instant>, node_name: &str)
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encode_frame_enforces_payload_ceiling_and_little_endian_length() {
+        let frame = encode_frame(FRAME_DATA, 0, b"hello").unwrap();
+        assert_eq!(&frame[..4], &[FRAME_DATA, 0, 5, 0]);
+        assert_eq!(&frame[4..], b"hello");
+
+        let max_buf = vec![0xabu8; TTY_MAX_PAYLOAD];
+        assert_eq!(
+            encode_frame(FRAME_DATA, 1, &max_buf).unwrap().len(),
+            4 + TTY_MAX_PAYLOAD
+        );
+        let over_buf = vec![0u8; TTY_MAX_PAYLOAD + 1];
+        assert!(encode_frame(FRAME_DATA, 0, &over_buf).is_err());
+    }
+
+    #[test]
+    fn encode_open_payload_encodes_root_vs_user_env_cwd_and_stderr_pipe() {
+        let mut env = BTreeMap::new();
+        env.insert("RUST_LOG".to_string(), "debug".to_string());
+
+        let root_payload = encode_open_payload(
+            "/bin/app",
+            &["--port".to_string(), "8080".to_string()],
+            Some("/tmp"),
+            Some("root"),
+            &env,
+        )
+        .unwrap();
+        assert_eq!(
+            u16::from_le_bytes([root_payload[0], root_payload[1]]),
+            TTY_VERSION
+        );
+
+        // Walk encoded TLV options after the 10-byte header
+        let parse_opts = |buf: &[u8]| -> Vec<(u8, Vec<u8>)> {
+            let mut idx = 10;
+            let mut opts = Vec::new();
+            while idx < buf.len() {
+                let tag = buf[idx];
+                let len = u16::from_le_bytes([buf[idx + 1], buf[idx + 2]]) as usize;
+                opts.push((tag, buf[idx + 3..idx + 3 + len].to_vec()));
+                idx += 3 + len;
+            }
+            assert_eq!(idx, buf.len());
+            opts
+        };
+
+        let root_opts = parse_opts(&root_payload);
+        assert!(root_opts.contains(&(2, b"RUST_LOG=debug".to_vec())));
+        assert!(root_opts.contains(&(131, b"/bin/app".to_vec())));
+        assert!(root_opts.contains(&(131, b"--port".to_vec())));
+        assert!(root_opts.contains(&(131, b"8080".to_vec())));
+        assert!(root_opts.contains(&(132, b"/tmp".to_vec())));
+        assert!(root_opts.contains(&(133, Vec::new())));
+        assert!(root_opts.contains(&(7, b"root".to_vec())));
+
+        let zero_opts = parse_opts(
+            &encode_open_payload("/bin/sh", &[], None, Some("0"), &BTreeMap::new()).unwrap(),
+        );
+        assert!(zero_opts.contains(&(7, b"0".to_vec())));
+
+        let user_opts = parse_opts(
+            &encode_open_payload("/bin/sh", &[], None, Some("guest"), &BTreeMap::new()).unwrap(),
+        );
+        assert!(user_opts.contains(&(7 | 128, b"guest".to_vec())));
+    }
+
+    #[test]
+    fn exit_status_and_decode_exit_payload_reject_malformed_frames() {
+        let ok = decode_exit_payload(&[0, 0]).unwrap();
+        assert!(ok.success());
+        assert_eq!(ok.exit_code, Some(0));
+        assert_eq!(ok.signal, None);
+
+        let fail = decode_exit_payload(&[0, 7]).unwrap();
+        assert!(!fail.success());
+        assert_eq!(fail.exit_code, Some(7));
+
+        let sig = decode_exit_payload(&[1, 9]).unwrap();
+        assert!(!sig.success());
+        assert_eq!(sig.signal, Some(9));
+
+        assert!(decode_exit_payload(&[]).is_err());
+        assert!(decode_exit_payload(&[0]).is_err());
+        assert!(decode_exit_payload(&[2, 0]).is_err());
+    }
+
+    #[test]
+    fn bounded_stream_incremental_search_handles_split_chunks_and_front_trim() {
+        let mut stream = BoundedStream::default();
+        let mut scanned = 0u64;
+
+        stream.append(b"0123456789", 16);
+        assert!(!stream.scan_incremental(b"READY", &mut scanned));
+        assert_eq!(scanned, 10);
+
+        // Push partial match "REA" across front-trim boundary, then "DY!"
+        stream.append(b"abcdefREA", 16);
+        assert_eq!(stream.buf.len(), 16);
+        assert!(stream.dropped_prefix > 0);
+        assert!(!stream.scan_incremental(b"READY", &mut scanned));
+
+        stream.append(
+            b"DY!
+", 16,
+        );
+        assert!(stream.scan_incremental(b"READY", &mut scanned));
+        assert!(stream.to_lossy_string().contains("READY!"));
+
+        // Overflowing Duration::MAX does not panic
+        let _ = deadline_after(Duration::MAX);
+    }
+}

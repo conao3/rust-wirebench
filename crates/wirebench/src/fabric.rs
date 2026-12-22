@@ -1262,4 +1262,285 @@ mod tests {
         fabric.deliver_delayed(ingress.cable_id, switch, MAX_HOP_DEPTH - 1, frame);
         assert_eq!(egress.stats().total_frames(), 1);
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_ipv4_udp_frame(
+        src_mac: [u8; 6],
+        dst_mac: [u8; 6],
+        src_ip: Ipv4Addr,
+        dst_ip: Ipv4Addr,
+        src_port: u16,
+        dst_port: u16,
+        payload_len: usize,
+        df: bool,
+    ) -> Vec<u8> {
+        let l4_len = 8 + payload_len;
+        let total_len = (20 + l4_len) as u16;
+        let mut out = Vec::with_capacity(ETH_HDR_LEN + total_len as usize);
+        out.extend_from_slice(&dst_mac);
+        out.extend_from_slice(&src_mac);
+        out.extend_from_slice(&ETH_IP.to_be_bytes());
+        out.push(0x45);
+        out.push(0);
+        out.extend_from_slice(&total_len.to_be_bytes());
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&(if df { 0x4000u16 } else { 0u16 }).to_be_bytes());
+        out.push(64);
+        out.push(crate::packet::PROTO_UDP);
+        out.extend_from_slice(&[0, 0]);
+        out.extend_from_slice(&src_ip.octets());
+        out.extend_from_slice(&dst_ip.octets());
+        let ip_ck = crate::packet::internet_checksum(&out[ETH_HDR_LEN..ETH_HDR_LEN + 20]);
+        out[ETH_HDR_LEN + 10..ETH_HDR_LEN + 12].copy_from_slice(&ip_ck.to_be_bytes());
+        out.extend_from_slice(&src_port.to_be_bytes());
+        out.extend_from_slice(&dst_port.to_be_bytes());
+        out.extend_from_slice(&(l4_len as u16).to_be_bytes());
+        out.extend_from_slice(&[0, 0]);
+        out.resize(ETH_HDR_LEN + total_len as usize, 0x5a);
+        out
+    }
+
+    fn make_arp_request(src_mac: [u8; 6], sender_ip: Ipv4Addr, target_ip: Ipv4Addr) -> Vec<u8> {
+        let mut out = Vec::with_capacity(ETH_HDR_LEN + 28);
+        out.extend_from_slice(&[0xff; 6]);
+        out.extend_from_slice(&src_mac);
+        out.extend_from_slice(&ETH_ARP.to_be_bytes());
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&ETH_IP.to_be_bytes());
+        out.push(6);
+        out.push(4);
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&src_mac);
+        out.extend_from_slice(&sender_ip.octets());
+        out.extend_from_slice(&[0; 6]);
+        out.extend_from_slice(&target_ip.octets());
+        out
+    }
+
+    #[test]
+    fn nat_coexists_with_on_packet_and_clear_faults_and_cut_runs_before_hooks() {
+        let fabric = Fabric::new(7);
+        let r_mac = [0x02, 0, 0, 0, 0, 1];
+        let s_mac = [0x02, 0, 0, 0, 0, 2];
+        let r_id = fabric.add_endpoint("router".into(), EndpointKind::Vm, r_mac, vec![]);
+        let s_id = fabric.add_endpoint("server".into(), EndpointKind::Vm, s_mac, vec![]);
+        let r_port = fabric.attach_vm_port(r_id, r_mac, Arc::new(|| {}));
+        let s_port = fabric.attach_vm_port(s_id, s_mac, Arc::new(|| {}));
+        let wan = fabric.add_cable("wan".into(), r_id, s_id);
+
+        let wan_ip = Ipv4Addr::new(198, 51, 100, 1);
+        let srv_ip = Ipv4Addr::new(198, 51, 100, 2);
+        let lan_ip = Ipv4Addr::new(10, 0, 0, 2);
+        let nat = crate::NatTable::attach(&wan, wan_ip, Direction::AtoB);
+
+        let hook_hits = Arc::new(AtomicU64::new(0));
+        let hook_hits_cb = Arc::clone(&hook_hits);
+        wan.on_packet(move |ctx| {
+            hook_hits_cb.fetch_add(1, Ordering::Relaxed);
+            // Wire tap on WAN cable always observes WAN IP, never private LAN IP
+            assert_eq!(ctx.ipv4.as_ref().unwrap().src_ip, wan_ip);
+            PacketAction::Forward
+        });
+
+        // While cut, neither NAT nor user hook runs
+        wan.cut();
+        let pkt = make_ipv4_udp_frame(r_mac, s_mac, lan_ip, srv_ip, 5000, 8080, 12, true);
+        r_port.send_frame(&pkt);
+        assert_eq!(hook_hits.load(Ordering::Relaxed), 0);
+        assert!(nat.entries().is_empty());
+        assert_eq!(wan.stats().dropped_cut, 1);
+
+        // Reconnect: both NAT and user hook execute
+        wan.reconnect();
+        r_port.send_frame(&pkt);
+        assert_eq!(hook_hits.load(Ordering::Relaxed), 1);
+        assert_eq!(nat.entries().len(), 1);
+        let rx = s_port.recv_frame().expect("server received NATted packet");
+        assert_eq!(parse_ipv4(&rx).unwrap().src_ip, wan_ip);
+
+        // clear_faults removes user hook and resets faults, while keeping NatTable active
+        wan.clear_faults();
+        let pkt2 = make_ipv4_udp_frame(r_mac, s_mac, lan_ip, srv_ip, 5001, 8080, 12, true);
+        r_port.send_frame(&pkt2);
+        assert_eq!(hook_hits.load(Ordering::Relaxed), 1);
+        assert_eq!(nat.entries().len(), 2);
+    }
+
+    #[test]
+    fn six_series_switches_deliver_and_switch_pmtud_records_unicast_pcap() {
+        let dir = tempfile::tempdir().unwrap();
+        let pcap_path = dir.path().join("switch_pmtud.pcapng");
+        let fabric = Fabric::new(99);
+        fabric
+            .attach_pcap(File::create(&pcap_path).unwrap())
+            .unwrap();
+
+        let mac_a = [0x02, 0, 0, 0, 0, 0x0a];
+        let mac_b = [0x02, 0, 0, 0, 0, 0x0b];
+        let a = fabric.add_endpoint("a".into(), EndpointKind::Vm, mac_a, vec![]);
+        let b = fabric.add_endpoint("b".into(), EndpointKind::Vm, mac_b, vec![]);
+        let port_a = fabric.attach_vm_port(a, mac_a, Arc::new(|| {}));
+        let port_b = fabric.attach_vm_port(b, mac_b, Arc::new(|| {}));
+
+        let mut prev = a;
+        let mut first_cable = None;
+        for idx in 0..6 {
+            let sw = fabric.add_endpoint(format!("sw{idx}"), EndpointKind::Switch, [0; 6], vec![]);
+            let c = fabric.add_cable(format!("leg{idx}"), prev, sw);
+            if first_cable.is_none() {
+                first_cable = Some(c);
+            }
+            prev = sw;
+        }
+        let _last = fabric.add_cable("leg6".into(), prev, b);
+
+        // Small frame traverses all 6 switches and 7 cables
+        let small = make_ipv4_udp_frame(
+            mac_a,
+            mac_b,
+            Ipv4Addr::new(10, 0, 0, 1),
+            Ipv4Addr::new(10, 0, 0, 2),
+            1111,
+            2222,
+            16,
+            true,
+        );
+        port_a.send_frame(&small);
+        assert!(port_b.recv_frame().is_some());
+
+        // Enforce MTU 200 with PMTUD on leg0 (VM -> Switch): reply source MAC must be mac_b (not [0; 6])
+        let leg0 = first_cable.unwrap();
+        leg0.set_mtu_with_pmtud(200);
+        let big = make_ipv4_udp_frame(
+            mac_a,
+            mac_b,
+            Ipv4Addr::new(10, 0, 0, 1),
+            Ipv4Addr::new(10, 0, 0, 2),
+            1111,
+            2222,
+            400,
+            true,
+        );
+        port_a.send_frame(&big);
+        let icmp_reply = port_a.recv_frame().expect("received PMTUD ICMP reply");
+        let (dst, src, _) = parse_ethernet(&icmp_reply).unwrap();
+        assert_eq!(dst, mac_a);
+        assert_eq!(src, mac_b);
+
+        // Oversized IPv6 frame is also dropped by set_mtu
+        let mut ipv6 = vec![0u8; ETH_HDR_LEN + 250];
+        ipv6[0..6].copy_from_slice(&mac_b);
+        ipv6[6..12].copy_from_slice(&mac_a);
+        ipv6[12..14].copy_from_slice(&crate::packet::ETH_IPV6.to_be_bytes());
+        ipv6[14] = 0x60;
+        port_a.send_frame(&ipv6);
+        assert_eq!(leg0.stats().dropped_mtu, 2);
+
+        fabric.flush_pcap();
+        let pcap_data = std::fs::read(&pcap_path).unwrap();
+        assert!(pcap_data.windows(6).any(|w| w == b":pmtud"));
+    }
+
+    #[test]
+    fn multi_cable_router_isolates_lan_switch_arp_and_unicast_from_wan() {
+        let fabric = Fabric::new(11);
+        let c_mac = [0x02, 0, 0, 0, 0, 1];
+        let r_mac = [0x02, 0, 0, 0, 0, 2];
+        let s_mac = [0x02, 0, 0, 0, 0, 3];
+
+        let client = fabric.add_endpoint(
+            "client".into(),
+            EndpointKind::Vm,
+            c_mac,
+            vec![SubnetIp {
+                ip: Ipv4Addr::new(10, 10, 0, 2),
+                prefix_len: 24,
+            }],
+        );
+        let sw = fabric.add_endpoint("lan-sw".into(), EndpointKind::Switch, [0; 6], vec![]);
+        let router = fabric.add_endpoint(
+            "router".into(),
+            EndpointKind::Vm,
+            r_mac,
+            vec![
+                SubnetIp {
+                    ip: Ipv4Addr::new(10, 10, 0, 1),
+                    prefix_len: 24,
+                },
+                SubnetIp {
+                    ip: Ipv4Addr::new(10, 20, 0, 1),
+                    prefix_len: 24,
+                },
+            ],
+        );
+        let server = fabric.add_endpoint(
+            "server".into(),
+            EndpointKind::Vm,
+            s_mac,
+            vec![SubnetIp {
+                ip: Ipv4Addr::new(10, 20, 0, 2),
+                prefix_len: 24,
+            }],
+        );
+
+        let c_port = fabric.attach_vm_port(client, c_mac, Arc::new(|| {}));
+        let r_port = fabric.attach_vm_port(router, r_mac, Arc::new(|| {}));
+        let _s_port = fabric.attach_vm_port(server, s_mac, Arc::new(|| {}));
+
+        let _access = fabric.add_cable("access".into(), client, sw);
+        let uplink = fabric.add_cable("uplink".into(), sw, router);
+        let wan = fabric.add_cable("wan".into(), router, server);
+
+        // Even with cold switch mac_table:
+        // 1) Router unicast to client goes ONLY on uplink, zero frames on wan
+        let unicast_to_client = make_ipv4_udp_frame(
+            r_mac,
+            c_mac,
+            Ipv4Addr::new(10, 10, 0, 1),
+            Ipv4Addr::new(10, 10, 0, 2),
+            80,
+            50000,
+            10,
+            false,
+        );
+        r_port.send_frame(&unicast_to_client);
+        assert!(c_port.recv_frame().is_some());
+        assert_eq!(wan.stats().total_frames(), 0);
+
+        // 2) Router ARP for WAN server goes ONLY on wan, zero extra frames on uplink
+        let uplink_before = uplink.stats().total_frames();
+        let arp_wan = make_arp_request(
+            r_mac,
+            Ipv4Addr::new(10, 20, 0, 1),
+            Ipv4Addr::new(10, 20, 0, 2),
+        );
+        r_port.send_frame(&arp_wan);
+        assert_eq!(uplink.stats().total_frames(), uplink_before);
+        assert_eq!(wan.stats().total_frames(), 1);
+
+        // SubnetIp::contains and set_direction_faults clamping
+        let all = SubnetIp {
+            ip: Ipv4Addr::new(0, 0, 0, 0),
+            prefix_len: 0,
+        };
+        let host = SubnetIp {
+            ip: Ipv4Addr::new(10, 0, 0, 9),
+            prefix_len: 32,
+        };
+        assert!(all.contains(Ipv4Addr::new(203, 0, 113, 7)));
+        assert!(host.contains(Ipv4Addr::new(10, 0, 0, 9)));
+        assert!(!host.contains(Ipv4Addr::new(10, 0, 0, 8)));
+
+        wan.set_direction_faults(
+            Direction::AtoB,
+            LinkFaults {
+                drop_rate: 4.2,
+                duplicate_rate: f64::NAN,
+                ..LinkFaults::default()
+            },
+        );
+        let inner = fabric.inner.lock().unwrap();
+        assert_eq!(inner.cables[wan.cable_id].faults_a_to_b.drop_rate, 1.0);
+        assert_eq!(inner.cables[wan.cable_id].faults_a_to_b.duplicate_rate, 0.0);
+    }
 }

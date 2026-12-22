@@ -528,4 +528,119 @@ mod tests {
         assert_eq!(&tx[6..12], &node_mac);
         assert_eq!(parse_arp(&tx).unwrap().sender_mac, node_mac);
     }
+
+    #[test]
+    fn parse_ipv4_handles_l2_padding_ip_options_truncation_and_fragments() {
+        // 1. 60-byte L2 padded frame holding a 24-byte IPv4 header (IHL=6) + 8-byte UDP datagram (total_len = 32)
+        let mut frame = vec![0xffu8; 60];
+        frame[0..6].copy_from_slice(&[0x02, 0, 0, 0, 0, 2]);
+        frame[6..12].copy_from_slice(&[0x02, 0, 0, 0, 0, 1]);
+        frame[12..14].copy_from_slice(&ETH_IP.to_be_bytes());
+        frame[14] = 0x46; // v4, IHL=6 (24 bytes)
+        frame[15] = 0;
+        frame[16..18].copy_from_slice(&32u16.to_be_bytes());
+        frame[20..22].copy_from_slice(&0x4000u16.to_be_bytes());
+        frame[22] = 64;
+        frame[23] = PROTO_UDP;
+        frame[26..30].copy_from_slice(&[192, 0, 2, 1]);
+        frame[30..34].copy_from_slice(&[192, 0, 2, 2]);
+        frame[34..38].fill(0x01); // NOP IP options
+        // UDP header at offset 14 + 24 = 38
+        frame[38..40].copy_from_slice(&1234u16.to_be_bytes());
+        frame[40..42].copy_from_slice(&5678u16.to_be_bytes());
+        frame[42..44].copy_from_slice(&8u16.to_be_bytes());
+        frame[44..46].copy_from_slice(&0u16.to_be_bytes());
+
+        let parsed = parse_ipv4(&frame).unwrap();
+        assert_eq!(parsed.ihl_bytes, 24);
+        assert_eq!(parsed.total_len, 32);
+        assert_eq!(parsed.src_port, Some(1234));
+        assert_eq!(parsed.dst_port, Some(5678));
+
+        // 2. If total_len = 26 (only 2 bytes of L4 despite 60-byte L2 padding), L4 ports must NOT be read from L2 pad!
+        let mut short_l4 = frame.clone();
+        short_l4[16..18].copy_from_slice(&26u16.to_be_bytes());
+        let parsed_short = parse_ipv4(&short_l4).unwrap();
+        assert_eq!(parsed_short.src_port, None);
+        assert_eq!(parsed_short.dst_port, None);
+
+        // 3. Non-initial fragment (frag_offset = 1) suppresses L4 port extraction
+        let mut non_init_frag = frame.clone();
+        non_init_frag[20..22].copy_from_slice(&0x0001u16.to_be_bytes());
+        let parsed_frag = parse_ipv4(&non_init_frag).unwrap();
+        assert_eq!(parsed_frag.src_port, None);
+        assert_eq!(parsed_frag.dst_port, None);
+
+        // 4. Truncated frame (ip.len() < total_len) is rejected
+        let mut truncated = frame[..ETH_HDR_LEN + 30].to_vec();
+        truncated[16..18].copy_from_slice(&32u16.to_be_bytes());
+        assert!(parse_ipv4(&truncated).is_none());
+    }
+
+    #[test]
+    fn deterministic_fuzz_parsers_never_panic_and_checksum_self_verifies() {
+        let mut state = 0x5749_5245_4245_4e43u64;
+        let mut next_u8 = || -> u8 {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            (state.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 56) as u8
+        };
+
+        for step in 0..2048usize {
+            let len = step % 200;
+            let mut buf: Vec<u8> = (0..len).map(|_| next_u8()).collect();
+            if step % 3 == 0 && buf.len() >= ETH_HDR_LEN {
+                buf[12..14].copy_from_slice(&ETH_IP.to_be_bytes());
+            } else if step % 5 == 0 && buf.len() >= ETH_HDR_LEN {
+                buf[12..14].copy_from_slice(&ETH_ARP.to_be_bytes());
+            }
+            let _ = parse_ethernet(&buf);
+            let _ = parse_ipv4(&buf);
+            let _ = parse_arp(&buf);
+            let _ =
+                build_icmp_frag_needed(&buf, [2, 0, 0, 0, 0, 1], Ipv4Addr::new(10, 0, 0, 1), 576);
+            let _ = rewrite_tx_mac(&buf, [2, 0, 0, 0, 0, 1], [2, 0, 0, 0, 0, 2]);
+            let _ = rewrite_rx_mac(&buf, [2, 0, 0, 0, 0, 2], [2, 0, 0, 0, 0, 1]);
+
+            if !buf.is_empty() && buf.len().is_multiple_of(2) {
+                let ck = internet_checksum(&buf);
+                let mut verified = buf;
+                verified.extend_from_slice(&ck.to_be_bytes());
+                assert_eq!(internet_checksum(&verified), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn pcapng_writer_preserves_block_framing_for_long_utf8_and_all_alignments() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("framing.pcapng");
+        let long_utf8 = "あ".repeat(2000); // 6000 UTF-8 bytes -> truncated safely on 3-byte boundary <= 4096
+        let file = File::create(&path).unwrap();
+        let mut writer = PcapNgWriter::new(file, &long_utf8).unwrap();
+
+        for len in 14..=19usize {
+            let pkt = vec![0x42u8; len];
+            writer.write_packet(&pkt, &long_utf8);
+        }
+        writer.flush();
+
+        let bytes = std::fs::read(&path).unwrap();
+        let mut pos = 0usize;
+        let mut block_types = Vec::new();
+        while pos < bytes.len() {
+            assert!(pos + 12 <= bytes.len());
+            let btype = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap());
+            let blen = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap()) as usize;
+            assert!(blen >= 12 && blen.is_multiple_of(4));
+            assert!(pos + blen <= bytes.len());
+            let trailer =
+                u32::from_le_bytes(bytes[pos + blen - 4..pos + blen].try_into().unwrap()) as usize;
+            assert_eq!(blen, trailer);
+            block_types.push(btype);
+            pos += blen;
+        }
+        assert_eq!(block_types, vec![0x0a0d_0d0a, 1, 6, 6, 6, 6, 6, 6]);
+    }
 }

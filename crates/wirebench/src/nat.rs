@@ -806,4 +806,151 @@ mod tests {
             assert_eq!(guard.forward.len(), (i as usize + 1).min(3));
         }
     }
+
+    #[test]
+    fn tcp_and_udp_roundtrip_flush_eviction_and_zero_checksum_normalization() {
+        let lan_ip = Ipv4Addr::new(10, 10, 0, 2);
+        let wan_ip = Ipv4Addr::new(10, 20, 0, 1);
+        let srv_ip = Ipv4Addr::new(10, 20, 0, 2);
+        let nat = NatTable::new_standalone(wan_ip, Direction::AtoB, 45_000, 45_010);
+
+        // TCP SYN outbound -> SYN-ACK inbound
+        let mut tcp = vec![0u8; 24];
+        tcp[0..2].copy_from_slice(&54321u16.to_be_bytes());
+        tcp[2..4].copy_from_slice(&443u16.to_be_bytes());
+        tcp[12] = 0x50;
+        tcp[13] = 0x02; // SYN
+        tcp[20..24].copy_from_slice(b"data");
+        let syn = build_ipv4_frame(lan_ip, srv_ip, PROTO_TCP, 0x4000, &tcp);
+        let PacketAction::Modify(syn_wan) = run_ctx(&nat, Direction::AtoB, &syn) else {
+            panic!("expected TCP SYN to be NATted");
+        };
+        let parsed_wan = parse_ipv4(&syn_wan).unwrap();
+        assert_eq!(parsed_wan.src_ip, wan_ip);
+        assert_eq!(parsed_wan.src_port, Some(45_000));
+        assert_eq!(
+            internet_checksum(&syn_wan[ETH_HDR_LEN..ETH_HDR_LEN + 20]),
+            0
+        );
+        assert_eq!(
+            l4_checksum(
+                &syn_wan[ETH_HDR_LEN + 12..ETH_HDR_LEN + 20],
+                PROTO_TCP,
+                &syn_wan[ETH_HDR_LEN + 20..]
+            ),
+            0
+        );
+
+        let mut syn_ack_l4 = vec![0u8; 20];
+        syn_ack_l4[0..2].copy_from_slice(&443u16.to_be_bytes());
+        syn_ack_l4[2..4].copy_from_slice(&45_000u16.to_be_bytes());
+        syn_ack_l4[12] = 0x50;
+        syn_ack_l4[13] = 0x12;
+        let syn_ack = build_ipv4_frame(srv_ip, wan_ip, PROTO_TCP, 0x4000, &syn_ack_l4);
+        let PacketAction::Modify(syn_ack_lan) = run_ctx(&nat, Direction::BtoA, &syn_ack) else {
+            panic!("expected inbound SYN-ACK to restore LAN destination");
+        };
+        let parsed_lan = parse_ipv4(&syn_ack_lan).unwrap();
+        assert_eq!(parsed_lan.dst_ip, lan_ip);
+        assert_eq!(parsed_lan.dst_port, Some(54321));
+        assert_eq!(nat.entries().len(), 1);
+        assert_eq!(nat.entries()[0].packets, 2);
+
+        // Flush conntrack -> subsequent inbound frame is dropped as unmapped
+        nat.flush_conntrack();
+        assert!(nat.entries().is_empty());
+        assert!(matches!(
+            run_ctx(&nat, Direction::BtoA, &syn_ack),
+            PacketAction::Drop
+        ));
+        assert_eq!(nat.dropped_unmapped(), 1);
+
+        // UDP checksum 0x0000 -> 0xffff normalization: search a 2-byte payload word that makes raw sum 0xffff
+        let mut found_ffff = false;
+        for word in 0..=u16::MAX {
+            let mut udp = vec![0u8; 10];
+            udp[0..2].copy_from_slice(&12000u16.to_be_bytes());
+            udp[2..4].copy_from_slice(&53u16.to_be_bytes());
+            udp[4..6].copy_from_slice(&10u16.to_be_bytes());
+            udp[8..10].copy_from_slice(&word.to_be_bytes());
+            let mut probe_ips = [0u8; 8];
+            probe_ips[0..4].copy_from_slice(&wan_ip.octets());
+            probe_ips[4..8].copy_from_slice(&srv_ip.octets());
+            let mut mapped_udp = udp.clone();
+            mapped_udp[0..2].copy_from_slice(&45_001u16.to_be_bytes());
+            if l4_checksum(&probe_ips, PROTO_UDP, &mapped_udp) == 0 {
+                let pkt = build_ipv4_frame(lan_ip, srv_ip, PROTO_UDP, 0, &udp);
+                let PacketAction::Modify(out) = run_ctx(&nat, Direction::AtoB, &pkt) else {
+                    panic!("expected UDP Modify");
+                };
+                assert_eq!(
+                    u16::from_be_bytes([out[ETH_HDR_LEN + 26], out[ETH_HDR_LEN + 27]]),
+                    0xffff
+                );
+                found_ffff = true;
+                break;
+            }
+        }
+        assert!(
+            found_ffff,
+            "expected to hit UDP 0x0000 -> 0xffff checksum case"
+        );
+
+        // Idle eviction clears both forward and reverse maps
+        nat.set_idle_timeout(Duration::ZERO);
+        assert!(nat.entries().is_empty());
+        let guard = nat.inner.lock().unwrap();
+        assert!(guard.forward.is_empty() && guard.reverse.is_empty());
+    }
+
+    #[test]
+    fn fragmented_udp_preserves_reassembled_checksum_and_payload_bytes() {
+        let lan_ip = Ipv4Addr::new(10, 10, 0, 2);
+        let wan_ip = Ipv4Addr::new(10, 20, 0, 1);
+        let srv_ip = Ipv4Addr::new(10, 20, 0, 2);
+        let nat = NatTable::new_standalone(wan_ip, Direction::AtoB, 46_000, 46_005);
+
+        // Build a full 16-byte UDP datagram (8-byte header + 8-byte payload) split into 2 IPv4 fragments:
+        // Fragment 0: MF=1, offset=0, 8 bytes (UDP header only)
+        // Fragment 1: MF=0, offset=1 (8 bytes), 8 bytes payload (resembles port numbers to detect corruption!)
+        let payload = [0x1f, 0x90, 0x00, 0x50, 0xde, 0xad, 0xbe, 0xef];
+        let mut full_udp = Vec::with_capacity(16);
+        full_udp.extend_from_slice(&33333u16.to_be_bytes());
+        full_udp.extend_from_slice(&9999u16.to_be_bytes());
+        full_udp.extend_from_slice(&16u16.to_be_bytes());
+        full_udp.extend_from_slice(&[0, 0]);
+        full_udp.extend_from_slice(&payload);
+        let mut orig_ips = [0u8; 8];
+        orig_ips[0..4].copy_from_slice(&lan_ip.octets());
+        orig_ips[4..8].copy_from_slice(&srv_ip.octets());
+        let orig_ck = l4_checksum(&orig_ips, PROTO_UDP, &full_udp);
+        let orig_ck = if orig_ck == 0 { 0xffff } else { orig_ck };
+        full_udp[6..8].copy_from_slice(&orig_ck.to_be_bytes());
+
+        let frag0 = build_ipv4_frame(lan_ip, srv_ip, PROTO_UDP, 0x2000, &full_udp[..8]);
+        let frag1 = build_ipv4_frame(lan_ip, srv_ip, PROTO_UDP, 0x0001, &full_udp[8..]);
+
+        let PacketAction::Modify(nat_frag0) = run_ctx(&nat, Direction::AtoB, &frag0) else {
+            panic!("frag0 modified");
+        };
+        let PacketAction::Modify(nat_frag1) = run_ctx(&nat, Direction::AtoB, &frag1) else {
+            panic!("frag1 modified");
+        };
+
+        // Payload of fragment 1 must be byte-identical!
+        assert_eq!(&nat_frag1[ETH_HDR_LEN + 20..], &payload);
+
+        // Reassemble translated fragments and verify full UDP checksum == 0!
+        let mut reassembled = Vec::with_capacity(16);
+        reassembled.extend_from_slice(&nat_frag0[ETH_HDR_LEN + 20..]);
+        reassembled.extend_from_slice(&nat_frag1[ETH_HDR_LEN + 20..]);
+        assert_eq!(
+            l4_checksum(
+                &nat_frag0[ETH_HDR_LEN + 12..ETH_HDR_LEN + 20],
+                PROTO_UDP,
+                &reassembled
+            ),
+            0
+        );
+    }
 }
