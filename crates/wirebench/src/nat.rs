@@ -5,15 +5,19 @@
 //! exercise real stateful NAT translation, ephemeral port mapping, idle conntrack eviction, and
 //! NAT state flushes (`flush_conntrack()`) completely offline with zero guest setup.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::Ipv4Addr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::fabric::{Cable, Direction, PacketAction, PacketContext};
 use crate::packet::{
-    ETH_HDR_LEN, ETH_IP, PROTO_ICMP, PROTO_TCP, PROTO_UDP, internet_checksum, parse_ipv4,
+    ETH_HDR_LEN, ETH_IP, PROTO_ICMP, PROTO_TCP, PROTO_UDP, internet_checksum, is_icmp_error_type,
+    parse_ipv4,
 };
+
+const EPHEMERAL_PORT_MIN: u16 = 40_000;
+const EPHEMERAL_PORT_MAX: u16 = 60_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct FlowKey {
@@ -56,6 +60,8 @@ struct NatInner {
     wan_ip: Ipv4Addr,
     outbound_dir: Direction,
     idle_timeout: Duration,
+    port_min: u16,
+    port_max: u16,
     next_port: u16,
     forward: HashMap<FlowKey, Mapping>,
     reverse: HashMap<ReverseKey, FlowKey>,
@@ -76,38 +82,55 @@ impl NatTable {
     /// - Return frames in the opposite direction matching a live conntrack entry have their
     ///   destination IP/port restored to the original LAN host; unmatched inbound frames are
     ///   dropped (real stateful firewall / symmetric NAT behavior!).
+    /// - Installed in a dedicated NAT slot on `cable` so user [`Cable::on_packet`] hooks and
+    ///   [`Cable::clear_faults`] do not detach the NAT engine.
     pub fn attach(cable: &Cable, wan_ip: Ipv4Addr, outbound_dir: Direction) -> Self {
-        let table = Self {
+        let table =
+            Self::new_standalone(wan_ip, outbound_dir, EPHEMERAL_PORT_MIN, EPHEMERAL_PORT_MAX);
+        let cloned = table.clone();
+        cable.set_nat_filter(outbound_dir, move |ctx| cloned.process(ctx));
+        table
+    }
+
+    fn new_standalone(
+        wan_ip: Ipv4Addr,
+        outbound_dir: Direction,
+        port_min: u16,
+        port_max: u16,
+    ) -> Self {
+        Self {
             inner: Arc::new(Mutex::new(NatInner {
                 wan_ip,
                 outbound_dir,
                 idle_timeout: Duration::from_secs(60),
-                next_port: 40_000,
+                port_min,
+                port_max,
+                next_port: port_min,
                 forward: HashMap::new(),
                 reverse: HashMap::new(),
                 dropped_unmapped: 0,
             })),
-        };
-        let cloned = table.clone();
-        cable.on_packet(move |ctx| cloned.process(ctx));
-        table
+        }
     }
 
     /// Configure the conntrack idle timeout (mappings older than this are evicted).
     pub fn set_idle_timeout(&self, timeout: Duration) {
-        self.inner.lock().unwrap().idle_timeout = timeout;
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .idle_timeout = timeout;
     }
 
     /// Immediately flush all conntrack mappings (simulates a NAT reboot or table expiry).
     pub fn flush_conntrack(&self) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.forward.clear();
         inner.reverse.clear();
     }
 
     /// Return all currently active conntrack entries.
     pub fn entries(&self) -> Vec<ConntrackEntry> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         evict_expired(&mut inner, now);
         let wan_ip = inner.wan_ip;
@@ -129,7 +152,10 @@ impl NatTable {
 
     /// Number of unsolicited / expired inbound packets dropped by the stateful NAT.
     pub fn dropped_unmapped(&self) -> u64 {
-        self.inner.lock().unwrap().dropped_unmapped
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .dropped_unmapped
     }
 
     fn process(&self, ctx: &PacketContext<'_>) -> PacketAction {
@@ -143,29 +169,144 @@ impl NatTable {
             return PacketAction::Forward;
         }
 
+        let ip_end = ETH_HDR_LEN + (ip.total_len as usize);
+        let l4_off = ETH_HDR_LEN + ip.ihl_bytes;
+        let flags_frag =
+            u16::from_be_bytes([ctx.frame[ETH_HDR_LEN + 6], ctx.frame[ETH_HDR_LEN + 7]]);
+        let more_fragments = (flags_frag & 0x2000) != 0;
+        let frag_offset = flags_frag & 0x1fff;
+
         let now = Instant::now();
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         evict_expired(&mut inner, now);
 
-        let (src_port, dst_port) = match ip.protocol {
-            PROTO_TCP | PROTO_UDP => match (ip.src_port, ip.dst_port) {
-                (Some(s), Some(d)) => (s, d),
-                _ => return PacketAction::Forward,
-            },
-            PROTO_ICMP => {
-                // Use ICMP Echo ID (bytes 4..6 of ICMP header) as pseudo-port
-                let l4_off = ETH_HDR_LEN + ip.ihl_bytes;
-                if ctx.frame.len() < l4_off + 6 {
+        // Non-initial IPv4 fragments carry no L4 header: never corrupt payload bytes as ports.
+        if frag_offset != 0 {
+            if ctx.direction == inner.outbound_dir {
+                if ip.src_ip == inner.wan_ip {
                     return PacketAction::Forward;
                 }
-                let id = u16::from_be_bytes([ctx.frame[l4_off + 4], ctx.frame[l4_off + 5]]);
-                (id, id)
+                let wan_ip = inner.wan_ip;
+                return PacketAction::Modify(rewrite_ipv4_addr_only(
+                    ctx.frame,
+                    ip.ihl_bytes,
+                    true,
+                    wan_ip,
+                ));
+            } else {
+                if ip.dst_ip != inner.wan_ip {
+                    return PacketAction::Forward;
+                }
+                // Match non-initial inbound fragment only when a unique LAN host has an active
+                // session for `(proto, remote_ip)`.
+                let lan_hosts: HashSet<Ipv4Addr> = inner
+                    .forward
+                    .keys()
+                    .filter(|k| k.proto == ip.protocol && k.remote_ip == ip.src_ip)
+                    .map(|k| k.lan_ip)
+                    .collect();
+                if lan_hosts.len() == 1
+                    && let Some(&lan_ip) = lan_hosts.iter().next()
+                {
+                    return PacketAction::Modify(rewrite_ipv4_addr_only(
+                        ctx.frame,
+                        ip.ihl_bytes,
+                        false,
+                        lan_ip,
+                    ));
+                }
+                inner.dropped_unmapped += 1;
+                return PacketAction::Drop;
             }
-            _ => return PacketAction::Forward,
+        }
+
+        // Handle ICMP Echo vs ICMP Error / informational messages explicitly.
+        if ip.protocol == PROTO_ICMP {
+            if ip_end < l4_off + 8 {
+                return PacketAction::Forward;
+            }
+            let icmp_type = ctx.frame[l4_off];
+            if ctx.direction == inner.outbound_dir {
+                if ip.src_ip == inner.wan_ip || icmp_type != 8 {
+                    return PacketAction::Forward;
+                }
+                let lan_id = u16::from_be_bytes([ctx.frame[l4_off + 4], ctx.frame[l4_off + 5]]);
+                let flow = FlowKey {
+                    proto: PROTO_ICMP,
+                    lan_ip: ip.src_ip,
+                    lan_port: lan_id,
+                    remote_ip: ip.dst_ip,
+                    remote_port: 0,
+                };
+                let wan_ip = inner.wan_ip;
+                let Some(wan_id) = get_or_insert_mapping(&mut inner, flow, now) else {
+                    return PacketAction::Drop;
+                };
+                return PacketAction::Modify(rewrite_ipv4_nat(
+                    ctx.frame,
+                    ip.ihl_bytes,
+                    PROTO_ICMP,
+                    true,
+                    ip.src_ip,
+                    lan_id,
+                    wan_ip,
+                    wan_id,
+                    more_fragments,
+                ));
+            } else {
+                if ip.dst_ip != inner.wan_ip {
+                    return PacketAction::Forward;
+                }
+                if icmp_type == 0 {
+                    let wan_id = u16::from_be_bytes([ctx.frame[l4_off + 4], ctx.frame[l4_off + 5]]);
+                    let rev = ReverseKey {
+                        proto: PROTO_ICMP,
+                        wan_port: wan_id,
+                        remote_ip: ip.src_ip,
+                        remote_port: 0,
+                    };
+                    let Some(&flow) = inner.reverse.get(&rev) else {
+                        inner.dropped_unmapped += 1;
+                        return PacketAction::Drop;
+                    };
+                    if let Some(m) = inner.forward.get_mut(&flow) {
+                        m.last_seen = now;
+                        m.packets += 1;
+                    }
+                    return PacketAction::Modify(rewrite_ipv4_nat(
+                        ctx.frame,
+                        ip.ihl_bytes,
+                        PROTO_ICMP,
+                        false,
+                        inner.wan_ip,
+                        wan_id,
+                        flow.lan_ip,
+                        flow.lan_port,
+                        more_fragments,
+                    ));
+                }
+                if is_icmp_error_type(icmp_type) {
+                    if let Some(translated) = translate_inbound_icmp_error(
+                        &mut inner,
+                        ctx.frame,
+                        ip.ihl_bytes,
+                        ip_end,
+                        now,
+                    ) {
+                        return PacketAction::Modify(translated);
+                    }
+                    return PacketAction::Forward;
+                }
+                return PacketAction::Forward;
+            }
+        }
+
+        // TCP / UDP
+        let (Some(src_port), Some(dst_port)) = (ip.src_port, ip.dst_port) else {
+            return PacketAction::Forward;
         };
 
         if ctx.direction == inner.outbound_dir {
-            // Do not SNAT traffic already originating from the WAN IP itself
             if ip.src_ip == inner.wan_ip {
                 return PacketAction::Forward;
             }
@@ -177,38 +318,22 @@ impl NatTable {
                 remote_port: dst_port,
             };
             let wan_ip = inner.wan_ip;
-            let wan_port = if let Some(m) = inner.forward.get_mut(&flow) {
-                m.last_seen = now;
-                m.packets += 1;
-                m.wan_port
-            } else {
-                let port = allocate_port(&mut inner, ip.protocol, ip.dst_ip, dst_port);
-                inner.forward.insert(
-                    flow,
-                    Mapping {
-                        flow,
-                        wan_port: port,
-                        last_seen: now,
-                        packets: 1,
-                    },
-                );
-                inner.reverse.insert(
-                    ReverseKey {
-                        proto: ip.protocol,
-                        wan_port: port,
-                        remote_ip: ip.dst_ip,
-                        remote_port: dst_port,
-                    },
-                    flow,
-                );
-                port
+            let Some(wan_port) = get_or_insert_mapping(&mut inner, flow, now) else {
+                return PacketAction::Drop;
             };
-
-            let rewritten =
-                rewrite_ipv4_nat(ctx.frame, ip.ihl_bytes, ip.protocol, true, wan_ip, wan_port);
+            let rewritten = rewrite_ipv4_nat(
+                ctx.frame,
+                ip.ihl_bytes,
+                ip.protocol,
+                true,
+                ip.src_ip,
+                src_port,
+                wan_ip,
+                wan_port,
+                more_fragments,
+            );
             PacketAction::Modify(rewritten)
         } else {
-            // Inbound return traffic destined to `wan_ip`
             if ip.dst_ip != inner.wan_ip {
                 return PacketAction::Forward;
             }
@@ -231,12 +356,137 @@ impl NatTable {
                 ip.ihl_bytes,
                 ip.protocol,
                 false,
+                inner.wan_ip,
+                dst_port,
                 flow.lan_ip,
                 flow.lan_port,
+                more_fragments,
             );
             PacketAction::Modify(rewritten)
         }
     }
+}
+
+fn get_or_insert_mapping(inner: &mut NatInner, flow: FlowKey, now: Instant) -> Option<u16> {
+    if let Some(m) = inner.forward.get_mut(&flow) {
+        m.last_seen = now;
+        m.packets += 1;
+        return Some(m.wan_port);
+    }
+    let port = allocate_port(inner, flow.proto, flow.remote_ip, flow.remote_port)?;
+    inner.forward.insert(
+        flow,
+        Mapping {
+            flow,
+            wan_port: port,
+            last_seen: now,
+            packets: 1,
+        },
+    );
+    inner.reverse.insert(
+        ReverseKey {
+            proto: flow.proto,
+            wan_port: port,
+            remote_ip: flow.remote_ip,
+            remote_port: flow.remote_port,
+        },
+        flow,
+    );
+    Some(port)
+}
+
+fn translate_inbound_icmp_error(
+    inner: &mut NatInner,
+    frame: &[u8],
+    outer_ihl: usize,
+    ip_end: usize,
+    now: Instant,
+) -> Option<Vec<u8>> {
+    let icmp_start = ETH_HDR_LEN + outer_ihl;
+    let quoted_ip_start = icmp_start + 8;
+    if ip_end < quoted_ip_start + 20 || (frame[quoted_ip_start] >> 4) != 4 {
+        return None;
+    }
+    let quoted_ihl = ((frame[quoted_ip_start] & 0x0f) as usize) * 4;
+    if quoted_ihl < 20 || ip_end < quoted_ip_start + quoted_ihl + 4 {
+        return None;
+    }
+    let quoted_src_ip = Ipv4Addr::new(
+        frame[quoted_ip_start + 12],
+        frame[quoted_ip_start + 13],
+        frame[quoted_ip_start + 14],
+        frame[quoted_ip_start + 15],
+    );
+    if quoted_src_ip != inner.wan_ip {
+        return None;
+    }
+    let quoted_dst_ip = Ipv4Addr::new(
+        frame[quoted_ip_start + 16],
+        frame[quoted_ip_start + 17],
+        frame[quoted_ip_start + 18],
+        frame[quoted_ip_start + 19],
+    );
+    let quoted_proto = frame[quoted_ip_start + 9];
+    let quoted_l4 = quoted_ip_start + quoted_ihl;
+
+    let rev = match quoted_proto {
+        PROTO_TCP | PROTO_UDP => {
+            let wan_port = u16::from_be_bytes([frame[quoted_l4], frame[quoted_l4 + 1]]);
+            let remote_port = u16::from_be_bytes([frame[quoted_l4 + 2], frame[quoted_l4 + 3]]);
+            ReverseKey {
+                proto: quoted_proto,
+                wan_port,
+                remote_ip: quoted_dst_ip,
+                remote_port,
+            }
+        }
+        PROTO_ICMP if ip_end >= quoted_l4 + 6 && frame[quoted_l4] == 8 => {
+            let wan_id = u16::from_be_bytes([frame[quoted_l4 + 4], frame[quoted_l4 + 5]]);
+            ReverseKey {
+                proto: PROTO_ICMP,
+                wan_port: wan_id,
+                remote_ip: quoted_dst_ip,
+                remote_port: 0,
+            }
+        }
+        _ => return None,
+    };
+
+    let &flow = inner.reverse.get(&rev)?;
+    if let Some(m) = inner.forward.get_mut(&flow) {
+        m.last_seen = now;
+        m.packets += 1;
+    }
+
+    let mut out = frame.to_vec();
+    // 1. Rewrite outer IPv4 destination (wan_ip -> flow.lan_ip) and recompute outer IPv4 checksum.
+    out[ETH_HDR_LEN + 16..ETH_HDR_LEN + 20].copy_from_slice(&flow.lan_ip.octets());
+    out[ETH_HDR_LEN + 10..ETH_HDR_LEN + 12].copy_from_slice(&[0, 0]);
+    let outer_ck = internet_checksum(&out[ETH_HDR_LEN..icmp_start]);
+    out[ETH_HDR_LEN + 10..ETH_HDR_LEN + 12].copy_from_slice(&outer_ck.to_be_bytes());
+
+    // 2. Rewrite quoted inner IPv4 source (wan_ip -> flow.lan_ip) and recompute inner IPv4 checksum.
+    out[quoted_ip_start + 12..quoted_ip_start + 16].copy_from_slice(&flow.lan_ip.octets());
+    out[quoted_ip_start + 10..quoted_ip_start + 12].copy_from_slice(&[0, 0]);
+    let inner_ck = internet_checksum(&out[quoted_ip_start..quoted_l4]);
+    out[quoted_ip_start + 10..quoted_ip_start + 12].copy_from_slice(&inner_ck.to_be_bytes());
+
+    // 3. Rewrite quoted inner L4 source port or ICMP Echo ID.
+    match quoted_proto {
+        PROTO_TCP | PROTO_UDP => {
+            out[quoted_l4..quoted_l4 + 2].copy_from_slice(&flow.lan_port.to_be_bytes());
+        }
+        PROTO_ICMP => {
+            out[quoted_l4 + 4..quoted_l4 + 6].copy_from_slice(&flow.lan_port.to_be_bytes());
+        }
+        _ => {}
+    }
+
+    // 4. Recompute outer ICMP checksum across the full ICMP payload.
+    out[icmp_start + 2..icmp_start + 4].copy_from_slice(&[0, 0]);
+    let icmp_ck = internet_checksum(&out[icmp_start..ip_end]);
+    out[icmp_start + 2..icmp_start + 4].copy_from_slice(&icmp_ck.to_be_bytes());
+    Some(out)
 }
 
 fn evict_expired(inner: &mut NatInner, now: Instant) {
@@ -259,11 +509,17 @@ fn evict_expired(inner: &mut NatInner, now: Instant) {
     }
 }
 
-fn allocate_port(inner: &mut NatInner, proto: u8, remote_ip: Ipv4Addr, remote_port: u16) -> u16 {
-    for _ in 0..20_000 {
+fn allocate_port(
+    inner: &mut NatInner,
+    proto: u8,
+    remote_ip: Ipv4Addr,
+    remote_port: u16,
+) -> Option<u16> {
+    let span = (inner.port_max as usize).saturating_sub(inner.port_min as usize) + 1;
+    for _ in 0..span {
         let candidate = inner.next_port;
-        inner.next_port = if inner.next_port >= 60_000 {
-            40_000
+        inner.next_port = if inner.next_port >= inner.port_max {
+            inner.port_min
         } else {
             inner.next_port + 1
         };
@@ -274,71 +530,134 @@ fn allocate_port(inner: &mut NatInner, proto: u8, remote_ip: Ipv4Addr, remote_po
             remote_port,
         };
         if !inner.reverse.contains_key(&rev) {
-            return candidate;
+            return Some(candidate);
         }
     }
-    inner.next_port
+    None
 }
 
-fn rewrite_ipv4_nat(
-    frame: &[u8],
-    ihl: usize,
-    proto: u8,
-    is_src: bool,
-    new_ip: Ipv4Addr,
-    new_port: u16,
-) -> Vec<u8> {
+fn rewrite_ipv4_addr_only(frame: &[u8], ihl: usize, is_src: bool, new_ip: Ipv4Addr) -> Vec<u8> {
     let mut out = frame.to_vec();
     let ip_start = ETH_HDR_LEN;
-    let total_len = u16::from_be_bytes([out[ip_start + 2], out[ip_start + 3]]) as usize;
-    let ip_end = (ip_start + total_len).min(out.len());
     let l4_start = ip_start + ihl;
-
     if is_src {
         out[ip_start + 12..ip_start + 16].copy_from_slice(&new_ip.octets());
     } else {
         out[ip_start + 16..ip_start + 20].copy_from_slice(&new_ip.octets());
     }
-
-    // Recompute IPv4 header checksum
     out[ip_start + 10..ip_start + 12].copy_from_slice(&[0, 0]);
     let ip_ck = internet_checksum(&out[ip_start..l4_start]);
     out[ip_start + 10..ip_start + 12].copy_from_slice(&ip_ck.to_be_bytes());
+    out
+}
 
-    // Rewrite L4 port / ICMP ID and recompute L4 checksum
+#[allow(clippy::too_many_arguments)]
+fn rewrite_ipv4_nat(
+    frame: &[u8],
+    ihl: usize,
+    proto: u8,
+    is_src: bool,
+    old_ip: Ipv4Addr,
+    old_port: u16,
+    new_ip: Ipv4Addr,
+    new_port: u16,
+    is_first_fragment: bool,
+) -> Vec<u8> {
+    let mut out = rewrite_ipv4_addr_only(frame, ihl, is_src, new_ip);
+    let ip_start = ETH_HDR_LEN;
+    let total_len = u16::from_be_bytes([out[ip_start + 2], out[ip_start + 3]]) as usize;
+    let ip_end = (ip_start + total_len).min(out.len());
+    let l4_start = ip_start + ihl;
+
     match proto {
         PROTO_TCP if ip_end >= l4_start + 20 => {
             let port_off = if is_src { l4_start } else { l4_start + 2 };
             out[port_off..port_off + 2].copy_from_slice(&new_port.to_be_bytes());
-            out[l4_start + 16..l4_start + 18].copy_from_slice(&[0, 0]);
-            let ck = l4_checksum(
-                &out[ip_start + 12..ip_start + 20],
-                PROTO_TCP,
-                &out[l4_start..ip_end],
-            );
+            let ck = if is_first_fragment {
+                let old_ck = u16::from_be_bytes([out[l4_start + 16], out[l4_start + 17]]);
+                incremental_checksum_ip_port(old_ck, old_ip, old_port, new_ip, new_port, false)
+            } else {
+                out[l4_start + 16..l4_start + 18].copy_from_slice(&[0, 0]);
+                l4_checksum(
+                    &out[ip_start + 12..ip_start + 20],
+                    PROTO_TCP,
+                    &out[l4_start..ip_end],
+                )
+            };
             out[l4_start + 16..l4_start + 18].copy_from_slice(&ck.to_be_bytes());
         }
         PROTO_UDP if ip_end >= l4_start + 8 => {
             let port_off = if is_src { l4_start } else { l4_start + 2 };
             out[port_off..port_off + 2].copy_from_slice(&new_port.to_be_bytes());
-            out[l4_start + 6..l4_start + 8].copy_from_slice(&[0, 0]);
-            let ck = l4_checksum(
-                &out[ip_start + 12..ip_start + 20],
-                PROTO_UDP,
-                &out[l4_start..ip_end],
-            );
-            let ck = if ck == 0 { 0xffff } else { ck };
+            let orig_ck = u16::from_be_bytes([out[l4_start + 6], out[l4_start + 7]]);
+            let ck = if is_first_fragment {
+                if orig_ck == 0 {
+                    0
+                } else {
+                    incremental_checksum_ip_port(orig_ck, old_ip, old_port, new_ip, new_port, true)
+                }
+            } else {
+                out[l4_start + 6..l4_start + 8].copy_from_slice(&[0, 0]);
+                let computed = l4_checksum(
+                    &out[ip_start + 12..ip_start + 20],
+                    PROTO_UDP,
+                    &out[l4_start..ip_end],
+                );
+                if computed == 0 { 0xffff } else { computed }
+            };
             out[l4_start + 6..l4_start + 8].copy_from_slice(&ck.to_be_bytes());
         }
         PROTO_ICMP if ip_end >= l4_start + 8 => {
             out[l4_start + 4..l4_start + 6].copy_from_slice(&new_port.to_be_bytes());
-            out[l4_start + 2..l4_start + 4].copy_from_slice(&[0, 0]);
-            let ck = internet_checksum(&out[l4_start..ip_end]);
+            let ck = if is_first_fragment {
+                let old_ck = u16::from_be_bytes([out[l4_start + 2], out[l4_start + 3]]);
+                incremental_checksum_u16(old_ck, old_port, new_port)
+            } else {
+                out[l4_start + 2..l4_start + 4].copy_from_slice(&[0, 0]);
+                internet_checksum(&out[l4_start..ip_end])
+            };
             out[l4_start + 2..l4_start + 4].copy_from_slice(&ck.to_be_bytes());
         }
         _ => {}
     }
     out
+}
+
+/// RFC 1624 incremental 16-bit one's complement checksum update for IPv4 + L4 port changes.
+fn incremental_checksum_ip_port(
+    old_check: u16,
+    old_ip: Ipv4Addr,
+    old_port: u16,
+    new_ip: Ipv4Addr,
+    new_port: u16,
+    udp_zero_is_ffff: bool,
+) -> u16 {
+    let o = old_ip.octets();
+    let n = new_ip.octets();
+    let mut ck = incremental_checksum_u16(
+        old_check,
+        u16::from_be_bytes([o[0], o[1]]),
+        u16::from_be_bytes([n[0], n[1]]),
+    );
+    ck = incremental_checksum_u16(
+        ck,
+        u16::from_be_bytes([o[2], o[3]]),
+        u16::from_be_bytes([n[2], n[3]]),
+    );
+    ck = incremental_checksum_u16(ck, old_port, new_port);
+    if udp_zero_is_ffff && ck == 0 {
+        0xffff
+    } else {
+        ck
+    }
+}
+
+fn incremental_checksum_u16(old_check: u16, old_word: u16, new_word: u16) -> u16 {
+    let mut sum = (!old_check as u32) + (!old_word as u32) + (new_word as u32);
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
 }
 
 fn l4_checksum(src_dst_ips: &[u8], proto: u8, l4_bytes: &[u8]) -> u16 {
@@ -349,4 +668,142 @@ fn l4_checksum(src_dst_ips: &[u8], proto: u8, l4_bytes: &[u8]) -> u16 {
     buf.extend_from_slice(&(l4_bytes.len() as u16).to_be_bytes());
     buf.extend_from_slice(l4_bytes);
     internet_checksum(&buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_ipv4_frame(
+        src_ip: Ipv4Addr,
+        dst_ip: Ipv4Addr,
+        proto: u8,
+        flags_frag: u16,
+        l4: &[u8],
+    ) -> Vec<u8> {
+        let total_len = (20 + l4.len()) as u16;
+        let mut frame = Vec::with_capacity(ETH_HDR_LEN + total_len as usize);
+        frame.extend_from_slice(&[0x02, 0, 0, 0, 0, 2]);
+        frame.extend_from_slice(&[0x02, 0, 0, 0, 0, 1]);
+        frame.extend_from_slice(&ETH_IP.to_be_bytes());
+        frame.push(0x45);
+        frame.push(0);
+        frame.extend_from_slice(&total_len.to_be_bytes());
+        frame.extend_from_slice(&0x1234u16.to_be_bytes());
+        frame.extend_from_slice(&flags_frag.to_be_bytes());
+        frame.push(64);
+        frame.push(proto);
+        frame.extend_from_slice(&[0, 0]);
+        frame.extend_from_slice(&src_ip.octets());
+        frame.extend_from_slice(&dst_ip.octets());
+        let ip_ck = internet_checksum(&frame[ETH_HDR_LEN..ETH_HDR_LEN + 20]);
+        frame[ETH_HDR_LEN + 10..ETH_HDR_LEN + 12].copy_from_slice(&ip_ck.to_be_bytes());
+        frame.extend_from_slice(l4);
+        frame
+    }
+
+    fn run_ctx(nat: &NatTable, dir: Direction, frame: &[u8]) -> PacketAction {
+        let ipv4 = parse_ipv4(frame);
+        let ctx = PacketContext {
+            cable: "wan",
+            direction: dir,
+            src_node: "router",
+            dst_node: "server",
+            ethertype: ETH_IP,
+            frame,
+            ipv4,
+        };
+        nat.process(&ctx)
+    }
+
+    #[test]
+    fn icmp_echo_roundtrip_and_pmtud_error_translation() {
+        let wan_ip = Ipv4Addr::new(10, 20, 0, 1);
+        let lan_ip = Ipv4Addr::new(10, 10, 0, 2);
+        let srv_ip = Ipv4Addr::new(10, 20, 0, 2);
+        let nat = NatTable::new_standalone(wan_ip, Direction::AtoB, 40_000, 40_005);
+
+        // 1. Outbound ICMP Echo Request with ID=0x1234 (different from 40000!)
+        let mut echo_req = vec![8, 0, 0, 0, 0x12, 0x34, 0x00, 0x01, b'p', b'i', b'n', b'g'];
+        let ck = internet_checksum(&echo_req);
+        echo_req[2..4].copy_from_slice(&ck.to_be_bytes());
+        let out_frame = build_ipv4_frame(lan_ip, srv_ip, PROTO_ICMP, 0x4000, &echo_req);
+
+        let PacketAction::Modify(nat_req) = run_ctx(&nat, Direction::AtoB, &out_frame) else {
+            panic!("expected outbound Echo Request to be modified");
+        };
+        assert_eq!(parse_ipv4(&nat_req).unwrap().src_ip, wan_ip);
+        assert_eq!(
+            internet_checksum(&nat_req[ETH_HDR_LEN..ETH_HDR_LEN + 20]),
+            0
+        );
+        assert_eq!(internet_checksum(&nat_req[ETH_HDR_LEN + 20..]), 0);
+        let mapped_id = u16::from_be_bytes([nat_req[ETH_HDR_LEN + 24], nat_req[ETH_HDR_LEN + 25]]);
+        assert_eq!(mapped_id, 40_000);
+
+        // 2. Inbound ICMP Echo Reply with mapped ID=40000 restores LAN IP + ID=0x1234
+        let mut echo_rep = vec![0, 0, 0, 0];
+        echo_rep.extend_from_slice(&mapped_id.to_be_bytes());
+        echo_rep.extend_from_slice(&[0x00, 0x01, b'p', b'i', b'n', b'g']);
+        let rep_ck = internet_checksum(&echo_rep);
+        echo_rep[2..4].copy_from_slice(&rep_ck.to_be_bytes());
+        let in_frame = build_ipv4_frame(srv_ip, wan_ip, PROTO_ICMP, 0, &echo_rep);
+
+        let PacketAction::Modify(restored) = run_ctx(&nat, Direction::BtoA, &in_frame) else {
+            panic!("expected inbound Echo Reply to match conntrack");
+        };
+        assert_eq!(parse_ipv4(&restored).unwrap().dst_ip, lan_ip);
+        assert_eq!(
+            u16::from_be_bytes([restored[ETH_HDR_LEN + 24], restored[ETH_HDR_LEN + 25]]),
+            0x1234
+        );
+        assert_eq!(internet_checksum(&restored[ETH_HDR_LEN + 20..]), 0);
+
+        // 3. Inbound PMTUD ICMP Type 3 Code 4 quoting `nat_req` translates both outer and inner IPs
+        let pmtud =
+            crate::packet::build_icmp_frag_needed(&nat_req, [0x02, 0, 0, 0, 0, 9], srv_ip, 700)
+                .unwrap();
+        let PacketAction::Modify(pmtud_lan) = run_ctx(&nat, Direction::BtoA, &pmtud) else {
+            panic!("expected PMTUD error quoting NAT session to be translated");
+        };
+        assert_eq!(parse_ipv4(&pmtud_lan).unwrap().dst_ip, lan_ip);
+        assert_eq!(
+            internet_checksum(&pmtud_lan[ETH_HDR_LEN..ETH_HDR_LEN + 20]),
+            0
+        );
+        assert_eq!(internet_checksum(&pmtud_lan[ETH_HDR_LEN + 20..]), 0);
+        let quoted_off = ETH_HDR_LEN + 20 + 8;
+        assert_eq!(
+            &pmtud_lan[quoted_off + 12..quoted_off + 16],
+            &lan_ip.octets()
+        );
+        assert_eq!(
+            u16::from_be_bytes([pmtud_lan[quoted_off + 24], pmtud_lan[quoted_off + 25]]),
+            0x1234
+        );
+    }
+
+    #[test]
+    fn port_exhaustion_preserves_bijection_and_drops_overflow() {
+        let wan_ip = Ipv4Addr::new(10, 20, 0, 1);
+        let srv_ip = Ipv4Addr::new(10, 20, 0, 2);
+        let nat = NatTable::new_standalone(wan_ip, Direction::AtoB, 50_000, 50_002); // 3 ports: 50000..=50002
+
+        for i in 0..4u16 {
+            let mut udp = vec![0u8; 8];
+            udp[0..2].copy_from_slice(&(10_000 + i).to_be_bytes());
+            udp[2..4].copy_from_slice(&8080u16.to_be_bytes());
+            udp[4..6].copy_from_slice(&8u16.to_be_bytes());
+            let pkt = build_ipv4_frame(Ipv4Addr::new(10, 10, 0, 2), srv_ip, PROTO_UDP, 0, &udp);
+            let act = run_ctx(&nat, Direction::AtoB, &pkt);
+            if i < 3 {
+                assert!(matches!(act, PacketAction::Modify(_)));
+            } else {
+                assert!(matches!(act, PacketAction::Drop));
+            }
+            let guard = nat.inner.lock().unwrap();
+            assert_eq!(guard.forward.len(), guard.reverse.len());
+            assert_eq!(guard.forward.len(), (i as usize + 1).min(3));
+        }
+    }
 }

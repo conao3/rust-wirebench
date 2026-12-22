@@ -2,7 +2,7 @@
 //! MAC translation helpers, and Wireshark-compatible PCAPng capture.
 
 use std::fs::File;
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::net::Ipv4Addr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -20,6 +20,8 @@ pub const TCP_SYN: u8 = 0x02;
 pub const TCP_RST: u8 = 0x04;
 pub const TCP_PSH: u8 = 0x08;
 pub const TCP_ACK: u8 = 0x10;
+
+const MAX_PCAP_OPT_BYTES: usize = 4096;
 
 /// Parsed IPv4 + L4 header summary for packet inspection callbacks (`on_packet`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -104,26 +106,35 @@ pub fn parse_ipv4(frame: &[u8]) -> Option<Ipv4Summary> {
         return None;
     }
     let total_len = u16::from_be_bytes([ip[2], ip[3]]);
+    let total_len_usize = total_len as usize;
+    if total_len_usize < ihl_bytes || ip.len() < total_len_usize {
+        return None;
+    }
     let flags_frag = u16::from_be_bytes([ip[6], ip[7]]);
     let dont_fragment = (flags_frag & 0x4000) != 0;
+    let frag_offset = flags_frag & 0x1fff;
     let ttl = ip[8];
     let protocol = ip[9];
     let src_ip = Ipv4Addr::new(ip[12], ip[13], ip[14], ip[15]);
     let dst_ip = Ipv4Addr::new(ip[16], ip[17], ip[18], ip[19]);
 
-    let l4 = &ip[ihl_bytes..];
-    let (src_port, dst_port, tcp_flags) = match protocol {
-        PROTO_TCP if l4.len() >= 14 => (
-            Some(u16::from_be_bytes([l4[0], l4[1]])),
-            Some(u16::from_be_bytes([l4[2], l4[3]])),
-            Some(l4[13]),
-        ),
-        PROTO_UDP if l4.len() >= 4 => (
-            Some(u16::from_be_bytes([l4[0], l4[1]])),
-            Some(u16::from_be_bytes([l4[2], l4[3]])),
-            None,
-        ),
-        _ => (None, None, None),
+    let l4 = &ip[ihl_bytes..total_len_usize];
+    let (src_port, dst_port, tcp_flags) = if frag_offset != 0 {
+        (None, None, None)
+    } else {
+        match protocol {
+            PROTO_TCP if l4.len() >= 14 => (
+                Some(u16::from_be_bytes([l4[0], l4[1]])),
+                Some(u16::from_be_bytes([l4[2], l4[3]])),
+                Some(l4[13]),
+            ),
+            PROTO_UDP if l4.len() >= 4 => (
+                Some(u16::from_be_bytes([l4[0], l4[1]])),
+                Some(u16::from_be_bytes([l4[2], l4[3]])),
+                None,
+            ),
+            _ => (None, None, None),
+        }
     };
 
     Some(Ipv4Summary {
@@ -184,6 +195,10 @@ pub fn internet_checksum(data: &[u8]) -> u16 {
     !(sum as u16)
 }
 
+pub(crate) fn is_icmp_error_type(icmp_type: u8) -> bool {
+    matches!(icmp_type, 3 | 4 | 5 | 11 | 12)
+}
+
 /// Synthesize an RFC 1191 ICMPv4 Type 3 Code 4 ("Fragmentation Needed and DF Set") frame
 /// directed back to the sender of `orig_frame`, allowing real Linux Path MTU Discovery (PMTUD).
 pub fn build_icmp_frag_needed(
@@ -192,8 +207,12 @@ pub fn build_icmp_frag_needed(
     responder_ip: Ipv4Addr,
     next_hop_mtu: u16,
 ) -> Option<Vec<u8>> {
-    let (_, orig_src_mac, ethertype) = parse_ethernet(orig_frame)?;
+    let (orig_dst_mac, orig_src_mac, ethertype) = parse_ethernet(orig_frame)?;
     if ethertype != ETH_IP || orig_frame.len() < ETH_HDR_LEN + 20 {
+        return None;
+    }
+    // RFC 1812: never generate ICMP errors for L2 broadcast or multicast frames.
+    if (orig_dst_mac[0] & 1) != 0 || (orig_src_mac[0] & 1) != 0 {
         return None;
     }
     let orig_ip = &orig_frame[ETH_HDR_LEN..];
@@ -201,11 +220,37 @@ pub fn build_icmp_frag_needed(
         return None;
     }
     let ihl = ((orig_ip[0] & 0x0f) as usize) * 4;
-    if ihl < 20 || orig_ip.len() < ihl {
+    let total_len = u16::from_be_bytes([orig_ip[2], orig_ip[3]]) as usize;
+    if ihl < 20 || total_len < ihl || orig_ip.len() < total_len {
         return None;
     }
-    // Quote original IP header + up to 8 bytes of L4 payload (RFC 792)
-    let quote_len = orig_ip.len().min(ihl + 8);
+
+    let orig_src_ip = Ipv4Addr::new(orig_ip[12], orig_ip[13], orig_ip[14], orig_ip[15]);
+    let orig_dst_ip = Ipv4Addr::new(orig_ip[16], orig_ip[17], orig_ip[18], orig_ip[19]);
+    if orig_dst_ip.is_broadcast()
+        || orig_dst_ip.is_multicast()
+        || orig_src_ip.is_broadcast()
+        || orig_src_ip.is_multicast()
+        || orig_src_ip.is_unspecified()
+    {
+        return None;
+    }
+
+    let orig_flags_frag = u16::from_be_bytes([orig_ip[6], orig_ip[7]]);
+    if (orig_flags_frag & 0x1fff) != 0 {
+        // RFC 1812: only fragment zero may elicit an ICMP error.
+        return None;
+    }
+
+    if orig_ip[9] == PROTO_ICMP {
+        let orig_l4 = &orig_ip[ihl..total_len];
+        if orig_l4.is_empty() || is_icmp_error_type(orig_l4[0]) {
+            return None;
+        }
+    }
+
+    // Quote original IP header + up to 8 bytes of L4 payload bounded by IPv4 total_len (RFC 792)
+    let quote_len = total_len.min(ihl + 8);
     let icmp_len = 8 + quote_len;
     let ip_total_len = (20 + icmp_len) as u16;
 
@@ -226,7 +271,7 @@ pub fn build_icmp_frag_needed(
     out.push(PROTO_ICMP);
     out.extend_from_slice(&0u16.to_be_bytes()); // Checksum placeholder
     out.extend_from_slice(&responder_ip.octets());
-    out.extend_from_slice(&orig_ip[12..16]); // dst = original src
+    out.extend_from_slice(&orig_src_ip.octets()); // dst = original src
 
     let ip_cksum = internet_checksum(&out[ip_start..ip_start + 20]);
     out[ip_start + 10..ip_start + 12].copy_from_slice(&ip_cksum.to_be_bytes());
@@ -292,13 +337,20 @@ pub fn format_mac(mac: [u8; 6]) -> String {
     )
 }
 
+fn truncate_utf8(value: &str, max_bytes: usize) -> &str {
+    &value[..value.floor_char_boundary(max_bytes)]
+}
+
 /// Zero-dependency Wireshark-compatible PCAPng writer (SHB + Ethernet IDB + EPB).
 pub struct PcapNgWriter {
-    file: File,
+    file: BufWriter<File>,
+    broken: bool,
 }
 
 impl PcapNgWriter {
-    pub fn new(mut file: File, iface_name: &str) -> std::io::Result<Self> {
+    pub fn new(file: File, iface_name: &str) -> std::io::Result<Self> {
+        let mut file = BufWriter::new(file);
+
         // Section Header Block (SHB)
         let mut shb = Vec::with_capacity(28);
         shb.extend_from_slice(&0x0a0d_0d0au32.to_le_bytes());
@@ -311,6 +363,7 @@ impl PcapNgWriter {
         file.write_all(&shb)?;
 
         // Interface Description Block (IDB, LINKTYPE_ETHERNET = 1)
+        let iface_name = truncate_utf8(iface_name, MAX_PCAP_OPT_BYTES);
         let name_bytes = iface_name.as_bytes();
         let name_pad = (4 - (name_bytes.len() % 4)) % 4;
         let opts_len = 4 + name_bytes.len() + name_pad + 4;
@@ -329,10 +382,16 @@ impl PcapNgWriter {
         idb.extend_from_slice(&idb_len.to_le_bytes());
         file.write_all(&idb)?;
         file.flush()?;
-        Ok(Self { file })
+        Ok(Self {
+            file,
+            broken: false,
+        })
     }
 
     pub fn write_packet(&mut self, frame: &[u8], comment: &str) {
+        if self.broken {
+            return;
+        }
         let now_us = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_micros() as u64)
@@ -343,6 +402,7 @@ impl PcapNgWriter {
         let cap_len = frame.len().min(65535);
         let frame_pad = (4 - (cap_len % 4)) % 4;
 
+        let comment = truncate_utf8(comment, MAX_PCAP_OPT_BYTES);
         let comment_bytes = comment.as_bytes();
         let comment_pad = (4 - (comment_bytes.len() % 4)) % 4;
         let opts_len = if !comment_bytes.is_empty() {
@@ -372,11 +432,18 @@ impl PcapNgWriter {
         }
 
         epb.extend_from_slice(&epb_len.to_le_bytes());
-        let _ = self.file.write_all(&epb);
+        if self.file.write_all(&epb).is_err() {
+            self.broken = true;
+        }
     }
 
     pub fn flush(&mut self) {
-        let _ = self.file.flush();
+        if self.broken {
+            return;
+        }
+        if self.file.flush().is_err() {
+            self.broken = true;
+        }
     }
 }
 
@@ -416,6 +483,30 @@ mod tests {
         assert_eq!(icmp_hdr[0], 3);
         assert_eq!(icmp_hdr[1], 4);
         assert_eq!(u16::from_be_bytes([icmp_hdr[6], icmp_hdr[7]]), 700);
+
+        // RFC 1812: never respond to an ICMP error with another ICMP error
+        assert!(
+            build_icmp_frag_needed(
+                &icmp,
+                [0x52, 0x54, 0x00, 0x10, 0x00, 0x01],
+                Ipv4Addr::new(10, 0, 0, 1),
+                600,
+            )
+            .is_none()
+        );
+
+        // RFC 1812: never respond to L2 broadcast or L3 multicast
+        let mut l2_bcast = orig.clone();
+        l2_bcast[0..6].fill(0xff);
+        assert!(
+            build_icmp_frag_needed(
+                &l2_bcast,
+                [0x52, 0x54, 0x00, 0x10, 0x00, 0x02],
+                Ipv4Addr::new(10, 0, 0, 2),
+                700,
+            )
+            .is_none()
+        );
     }
 
     #[test]
