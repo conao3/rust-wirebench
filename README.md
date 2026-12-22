@@ -9,8 +9,8 @@
   <a href="https://docs.rs/wirebench"><img src="https://img.shields.io/docsrs/wirebench" alt="docs.rs"></a>
   <a href="https://github.com/conao3/rust-wirebench/releases"><img src="https://img.shields.io/github/v/release/conao3/rust-wirebench" alt="GitHub Release"></a>
   <a href="https://github.com/conao3/rust-wirebench/actions/workflows/ci.yml"><img src="https://github.com/conao3/rust-wirebench/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/conao3/rust-wirebench" alt="License: Apache-2.0"></a>
-  <a href="Cargo.toml"><img src="https://img.shields.io/badge/Rust-edition%202024-orange" alt="Rust edition 2024"></a>
+  <a href="https://github.com/conao3/rust-wirebench/blob/main/LICENSE"><img src="https://img.shields.io/github/license/conao3/rust-wirebench" alt="License: Apache-2.0"></a>
+  <a href="https://github.com/conao3/rust-wirebench/blob/main/Cargo.toml"><img src="https://img.shields.io/badge/Rust-edition%202024-orange" alt="Rust edition 2024"></a>
   <a href="https://github.com/conao3/rust-wirebench/stargazers"><img src="https://img.shields.io/github/stars/conao3/rust-wirebench?style=flat" alt="GitHub stars"></a>
 </p>
 
@@ -18,9 +18,9 @@
   <a href="#why-wirebench">Why wirebench</a> |
   <a href="#install">Install</a> |
   <a href="#quick-example">Quick Example</a> |
-  <a href="#benchmarks-linux-x86_64-host-alpine-linux-734-aarch64-128-mibnode">Benchmarks</a> |
+  <a href="#benchmarks">Benchmarks</a> |
   <a href="#cli-cargo-wirebench">CLI</a> |
-  <a href="#upstream-unkernel-rs-patch">Upstream Patch</a> |
+  <a href="#vm-runtime">VM Runtime</a> |
   <a href="#license">License</a>
 </p>
 
@@ -74,6 +74,8 @@ use wirebench::{GuestBinary, Lab};
 
 #[test]
 fn client_recovers_after_cable_cut() -> wirebench::Result<()> {
+    // Point GuestBinary::cargo_build at your crate (e.g. concat!(env!("CARGO_MANIFEST_DIR"), "/../my-app")).
+    // "examples/reconnecting-app" below refers to this repository's bundled example crate:
     let server_bin = GuestBinary::cargo_build("examples/reconnecting-app", "echo-server")?;
     let client_bin = GuestBinary::cargo_build("examples/reconnecting-app", "reconnecting-client")?;
 
@@ -106,24 +108,35 @@ link references, and node MAC addresses without preloading artifacts or opening
 a packet capture file. `build()` also validates before taking those steps and
 reports guest network configuration errors separately.
 
-## Benchmarks (Linux `x86_64` host, Alpine Linux 7.3.4+ `aarch64`, 128 MiB/node)
+## Benchmarks
+
+Measured on a Linux `x86_64` host running a Linux 7.3.4+ `aarch64` kernel with an Alpine rootfs (`128 MiB` RAM per node):
 
 | Scenario | VM Boot/Restore | Guest Net Config | Total Lab Startup |
 | --- | --- | --- | --- |
-| 2-node cold boot (`snapshot_cache(false)`) | ~3,358 ms | ~54–205 ms | ~3,353–3,598 ms |
+| 2-node cold boot (`snapshot_cache(false)`) | ~3,299-3,393 ms | ~54-205 ms | ~3,353-3,598 ms |
 | 2-node warm `.ukram` DiskCache (first test in process) | ~36 ms | ~32 ms | ~376 ms (incl. 308 ms `.ukram` load) |
-| 2-node warm `.ukram` MemoryCache (subsequent tests) | ~33–94 ms | ~34–81 ms | **~68–175 ms** |
-| 3-node routed topology (`Client <-> Router <-> Server`, MemoryCache) | ~36–98 ms | ~46–126 ms | **~82–224 ms** |
+| 2-node warm `.ukram` MemoryCache (subsequent tests) | ~33-94 ms | ~34-81 ms | **~68-175 ms** |
+| 3-node routed topology (`Client <-> Router <-> Server`, MemoryCache) | ~36-98 ms | ~46-126 ms | **~82-224 ms** |
 
 Base snapshot file size: **4.9 MiB** compressed (`.ukram`).
-Baseline real kernel-to-kernel ICMP RTT: **0.23–0.89 ms**; unmodified Tokio TCP ping-pong RTT: **0–3 ms** (under `cable.set_delay(80ms)`: **161–164 ms**).
+Baseline real kernel-to-kernel ICMP RTT: **0.23-0.89 ms**; unmodified Tokio TCP ping-pong RTT: **0-3 ms** (under `cable.set_delay(80ms)`: **161-164 ms**).
+
+Reproduce locally on your machine:
+
+```bash
+cargo test --locked --release -p wirebench --test e2e_network_lab e2e_snapshot_cache_vs_cold_boot_benchmark -- --nocapture
+```
 
 ## CLI (`cargo-wirebench`)
 
 ```bash
 cargo wirebench doctor          # Check aarch64-unknown-linux-musl target, cross-linker, and cache
 cargo wirebench cache           # Pre-warm the base Linux 7.x .ukram live-RAM snapshot
+cargo wirebench cache --rebuild --memory-mib 256 --cpus 2 --distro alpine
 cargo wirebench cache --clear   # Clear cached wirebench snapshots
+cargo wirebench test --guest-manifest-dir examples/reconnecting-app \
+  --guest-bin echo-server --guest-bin reconnecting-client -- --release
 ```
 
 ## VM Runtime
@@ -142,4 +155,4 @@ gh workflow run release.yml --repo conao3/rust-wirebench --ref main -f version_b
 
 ## License
 
-Licensed under [Apache-2.0](LICENSE).
+Licensed under [Apache-2.0](https://github.com/conao3/rust-wirebench/blob/main/LICENSE).
