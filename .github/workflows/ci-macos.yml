@@ -1,0 +1,75 @@
+name: CI (macOS)
+
+on:
+  schedule:
+    - cron: '0 18 * * 0'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-macos-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check-and-test:
+    name: Test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check forbidden typography symbols
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          python3 -c '
+          import pathlib, subprocess, sys
+          bad = []
+          for f in subprocess.check_output(["git", "ls-files"], text=True).splitlines():
+              p = pathlib.Path(f)
+              if p.suffix in {".png"}:
+                  continue
+              t = p.read_text(encoding="utf-8")
+              for i, line in enumerate(t.splitlines(), 1):
+                  for ch in ("\u30fb", "\u00b7", "\u2014"):
+                      if ch in line:
+                          bad.append(f"{f}:{i}: U+{ord(ch):04X}")
+          if bad:
+              print("\n".join(bad), file=sys.stderr)
+              sys.exit(1)
+          '
+      - name: Install the Rust toolchain
+        run: rustup toolchain install
+      - name: Add the Rust target
+        run: rustup target add aarch64-unknown-linux-musl
+      - name: Check formatting
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          cargo fmt --all -- --check
+          cargo fmt --manifest-path examples/reconnecting-app/Cargo.toml -- --check
+      - name: Clippy
+        run: |
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo clippy --locked --manifest-path examples/reconnecting-app/Cargo.toml --target aarch64-unknown-linux-musl --all-targets -- -D warnings
+      - name: Documentation
+        if: matrix.os == 'ubuntu-latest'
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --locked --workspace --no-deps
+      - name: Unit and doc tests
+        run: |
+          cargo test --locked --workspace --lib --bins
+          cargo test --locked --workspace --doc
+      - name: Package dry-run
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo publish --workspace --locked --dry-run
+      - name: E2E Linux 7.x network lab tests
+        run: cargo test --locked --release -p wirebench --test e2e_network_lab -- --test-threads=1
+      - name: CLI doctor check
+        run: cargo run --locked --release --bin cargo-wirebench -- doctor
