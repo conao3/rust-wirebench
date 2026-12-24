@@ -26,7 +26,49 @@
 
 # wirebench
 
-Test **unmodified Rust network binaries** (`tokio`, `reqwest`, `hyper`, etc.) across **real Linux micro-VMs** with programmable L2 fault injection inside ordinary `cargo test`, with **no `sudo`, no Docker, no KVM, and no socket mocks**.
+## The problem
+
+A client that talks to `127.0.0.1` in `cargo test` never loses its network. Reconnect loops,
+timeouts, retransmits, Path MTU discovery, and NAT expiry stay untested until production,
+because exercising them usually takes `sudo tc netem`, Docker networks, or a mocked socket that
+is not the code you ship.
+
+`wirebench` runs your **unmodified Rust binaries** (`tokio`, `reqwest`, `hyper`, etc.) on
+**real Linux micro-VMs** and lets the test unplug the cable between them. No `sudo`, no Docker,
+no KVM, no socket mocks.
+
+## One command
+
+With a test such as the [Quick Example](#quick-example) in your crate:
+
+```bash
+cargo test
+```
+
+## Before and after
+
+Both outputs come from the same unmodified `reconnecting-client` in the bundled
+[example app](https://github.com/conao3/rust-wirebench/tree/main/examples/reconnecting-app).
+
+**Before**, on loopback, the reconnect path never runs:
+
+```text
+CONNECTED count=1
+PONG seq=1 rtt_ms=0 reply=PONG seq=1 peer=127.0.0.1:41418
+PONG seq=2 rtt_ms=0 reply=PONG seq=2 peer=127.0.0.1:41418
+PONG seq=3 rtt_ms=0 reply=PONG seq=3 peer=127.0.0.1:41418
+```
+
+**After**, with `cable.cut()` and `cable.reconnect()` in the test:
+
+```text
+CONNECTED count=1
+PONG seq=1 rtt_ms=2 reply=PONG seq=1 peer=10.0.0.1:47514
+PONG seq=2 rtt_ms=2 reply=PONG seq=2 peer=10.0.0.1:47514
+DISCONNECTED reason=timeout seq=3
+RECONNECTED count=2
+PONG seq=4 rtt_ms=1 reply=PONG seq=4 peer=10.0.0.1:47526
+```
 
 Built on [`unkernel-rs`](https://github.com/NJannasch/unkernel-rs) (`wasmtime` + Linux on WebAssembly).
 
@@ -38,9 +80,10 @@ Built on [`unkernel-rs`](https://github.com/NJannasch/unkernel-rs) (`wasmtime` +
   - `cable.set_delay(Duration)` / `cable.set_jitter(Duration)`
   - `cable.set_drop_rate(0.0..=1.0)` / `cable.set_duplicate_rate(0.0..=1.0)`
   - `cable.set_mtu(Some(bytes))` / `cable.set_mtu_with_pmtud(bytes)` (real ICMP Type 3 Code 4 Fragmentation Needed for Linux PMTUD)
-  - `cable.set_bandwidth_bps(Some(bps))`
-  - `cable.set_direction_faults(Direction::AtoB | BtoA, LinkFaults)` (asymmetric links)
-  - `cable.on_packet(|pkt| PacketAction::Forward | Drop | Delay(_) | Modify(_))`
+  - `cable.set_bandwidth_bytes_per_sec(Some(125_000))` (bytes, not bits: this is 1 Mbit/s)
+  - `cable.set_direction_faults(Direction::AtoB, LinkFaults::new().drop_rate(0.1))` (asymmetric links)
+  - `cable.on_packet(|pkt| PacketAction::Forward | Drop | Delay(_) | Modify(_))` (single filter), or chain several with `cable.add_packet_filter(...)`
+  - `cable.stats()` (forwarded frames plus drops by cause: cut, loss, MTU, filter, full queue, hop limit)
   - `lab.attach_nat(cable, wan_ip, Direction)` (stateful SNAT + conntrack table with `flush_conntrack()` & idle timeout)
   - `Lab::builder().pcap("lab.pcapng")` (Wireshark-compatible PCAPng capture)
 - **Multi-node topologies:** Client/Server pairs, zero-VM virtual L2 switches (`builder.switch(...)`), and real Linux L3 routers (`builder.router(...)` with `net.ipv4.ip_forward=1` and `/proc/net/nf_conntrack`).
@@ -103,14 +146,20 @@ fn client_recovers_after_cable_cut() -> wirebench::Result<()> {
 ```
 
 To check a topology without booting any guests, call `builder.validate()?` before
-`builder.build()?`. Validation checks VM resources, endpoint and cable names,
-link references, and node MAC addresses without preloading artifacts or opening
-a packet capture file. `build()` also validates before taking those steps and
-reports guest network configuration errors separately.
+`builder.build()?`. Builder methods never panic on malformed input: validation reports every
+problem at once, covering invalid addresses, routes, and gateways, VM resources, endpoint and
+cable names, link references, duplicate MAC and IPv4 addresses, node MTU outside `68..=65535`,
+and cabling loops between virtual switches. It neither preloads artifacts nor opens a packet
+capture file. `build()` also validates before taking those steps and reports guest network
+configuration errors separately.
 
 ## Benchmarks
 
 Measured on a Linux `x86_64` host running a Linux 7.3.4+ `aarch64` kernel with an Alpine rootfs (`128 MiB` RAM per node):
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/conao3/rust-wirebench/main/docs/assets/startup-benchmark.png" alt="Worst-case total lab startup: 2-node cold boot 3,598 ms, 2-node from disk cache 376 ms, 2-node from memory cache 175 ms, 3-node routed from memory cache 224 ms" width="760">
+</p>
 
 | Scenario | VM Boot/Restore | Guest Net Config | Total Lab Startup |
 | --- | --- | --- | --- |
@@ -131,13 +180,16 @@ cargo test --locked --release -p wirebench --test e2e_network_lab e2e_snapshot_c
 ## CLI (`cargo-wirebench`)
 
 ```bash
-cargo wirebench doctor          # Check aarch64-unknown-linux-musl target, cross-linker, and cache
+cargo wirebench doctor          # Check rustc, the guest target, cross-linkers, and cache
 cargo wirebench cache           # Pre-warm the base Linux 7.x .ukram live-RAM snapshot
 cargo wirebench cache --rebuild --memory-mib 256 --cpus 2 --distro alpine
 cargo wirebench cache --clear   # Clear cached wirebench snapshots
 cargo wirebench test --guest-manifest-dir examples/reconnecting-app \
   --guest-bin echo-server --guest-bin reconnecting-client -- --release
 ```
+
+`doctor` exits with status 1 when `rustc`, the `aarch64-unknown-linux-musl` target, or every
+supported cross-linker is missing, so it can gate a CI job.
 
 ## VM Runtime
 
@@ -152,6 +204,19 @@ Releases are published via GitHub Actions OIDC Trusted Publishing (`.github/work
 ```bash
 gh workflow run release.yml --repo conao3/rust-wirebench --ref main -f version_bump=patch
 ```
+
+Each release ships `cargo-wirebench` for Linux (glibc and static musl) and macOS on `x86_64` and
+`aarch64`, and for Windows on `x86_64`. Verify the build provenance of a downloaded archive, for example:
+
+```bash
+gh attestation verify cargo-wirebench-v0.2.0-x86_64-unknown-linux-musl.tgz --repo conao3/rust-wirebench
+```
+
+## Verification
+
+Property tests (`proptest`) cover the frame parsers, checksums, subnet matching, and NAT table.
+[`proofs/`](https://github.com/conao3/rust-wirebench/tree/main/proofs) holds Lean 4 proofs of
+models of the checksum, subnet, and NAT port-cursor arithmetic; CI builds them.
 
 ## License
 

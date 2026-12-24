@@ -38,6 +38,7 @@ struct ReverseKey {
 
 /// Snapshot of a live conntrack mapping inside [`NatTable`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ConntrackEntry {
     pub proto: u8,
     pub lan_ip: Ipv4Addr,
@@ -171,10 +172,8 @@ impl NatTable {
 
         let ip_end = ETH_HDR_LEN + (ip.total_len as usize);
         let l4_off = ETH_HDR_LEN + ip.ihl_bytes;
-        let flags_frag =
-            u16::from_be_bytes([ctx.frame[ETH_HDR_LEN + 6], ctx.frame[ETH_HDR_LEN + 7]]);
-        let more_fragments = (flags_frag & 0x2000) != 0;
-        let frag_offset = flags_frag & 0x1fff;
+        let more_fragments = ip.more_fragments;
+        let frag_offset = ip.fragment_offset;
 
         let now = Instant::now();
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -611,7 +610,12 @@ fn rewrite_ipv4_nat(
             out[l4_start + 4..l4_start + 6].copy_from_slice(&new_port.to_be_bytes());
             let ck = if is_first_fragment {
                 let old_ck = u16::from_be_bytes([out[l4_start + 2], out[l4_start + 3]]);
-                incremental_checksum_u16(old_ck, old_port, new_port)
+                // Store negative zero: a message whose words are all zero after the rewrite
+                // only verifies with 0xffff, and 0xffff verifies wherever 0 does.
+                match incremental_checksum_u16(old_ck, old_port, new_port) {
+                    0 => 0xffff,
+                    ck => ck,
+                }
             } else {
                 out[l4_start + 2..l4_start + 4].copy_from_slice(&[0, 0]);
                 internet_checksum(&out[l4_start..ip_end])
@@ -952,5 +956,170 @@ mod tests {
             ),
             0
         );
+    }
+
+    #[test]
+    fn icmp_identifier_update_stores_negative_zero_for_an_all_zero_message() {
+        // First fragment of an Echo Reply whose restored identifier, sequence number, and
+        // payload are all zero: only 0xffff verifies (proofs/WirebenchProofs/Checksum.lean).
+        let wan_id = 40_000u16;
+        let mut reply = vec![0u8; 8];
+        reply[4..6].copy_from_slice(&wan_id.to_be_bytes());
+        let ck = internet_checksum(&reply);
+        reply[2..4].copy_from_slice(&ck.to_be_bytes());
+        let frame = build_ipv4_frame(
+            Ipv4Addr::new(10, 20, 0, 2),
+            Ipv4Addr::new(10, 20, 0, 1),
+            PROTO_ICMP,
+            0x2000,
+            &reply,
+        );
+        let restored = rewrite_ipv4_nat(
+            &frame,
+            20,
+            PROTO_ICMP,
+            false,
+            Ipv4Addr::new(10, 20, 0, 1),
+            wan_id,
+            Ipv4Addr::new(10, 10, 0, 2),
+            0,
+            true,
+        );
+        let icmp = &restored[ETH_HDR_LEN + 20..];
+        assert_eq!(&icmp[2..4], &[0xff, 0xff]);
+        assert_eq!(internet_checksum(icmp), 0);
+    }
+
+    mod properties {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn l4_segment(proto: u8, src_port: u16, dst_port: u16, payload: &[u8]) -> Vec<u8> {
+            let mut l4 = Vec::new();
+            l4.extend_from_slice(&src_port.to_be_bytes());
+            l4.extend_from_slice(&dst_port.to_be_bytes());
+            if proto == PROTO_TCP {
+                l4.extend_from_slice(&[0; 8]);
+                l4.extend_from_slice(&[0x50, 0x18, 0xff, 0xff, 0, 0, 0, 0]);
+            } else {
+                l4.extend_from_slice(&((8 + payload.len()) as u16).to_be_bytes());
+                l4.extend_from_slice(&[0, 0]);
+            }
+            l4.extend_from_slice(payload);
+            l4
+        }
+
+        fn checksummed_frame(
+            proto: u8,
+            src: (Ipv4Addr, u16),
+            dst: (Ipv4Addr, u16),
+            payload: &[u8],
+        ) -> Vec<u8> {
+            let mut l4 = l4_segment(proto, src.1, dst.1, payload);
+            let mut ips = src.0.octets().to_vec();
+            ips.extend_from_slice(&dst.0.octets());
+            let ck_off = if proto == PROTO_TCP { 16 } else { 6 };
+            let ck = match l4_checksum(&ips, proto, &l4) {
+                0 if proto == PROTO_UDP => 0xffff,
+                ck => ck,
+            };
+            l4[ck_off..ck_off + 2].copy_from_slice(&ck.to_be_bytes());
+            build_ipv4_frame(src.0, dst.0, proto, 0x4000, &l4)
+        }
+
+        fn checksums_verify(frame: &[u8], proto: u8) -> bool {
+            let ip = &frame[ETH_HDR_LEN..];
+            internet_checksum(&ip[..20]) == 0 && l4_checksum(&ip[12..20], proto, &ip[20..]) == 0
+        }
+
+        fn lan_host() -> impl Strategy<Value = Ipv4Addr> {
+            (1u8..=254).prop_map(|host| Ipv4Addr::new(10, 10, 0, host))
+        }
+
+        proptest! {
+            /// Outbound translation followed by the matching reply restores the LAN endpoint,
+            /// and every rewritten frame still carries valid IPv4 and L4 checksums.
+            #[test]
+            fn outbound_then_reply_restores_the_lan_endpoint(
+                proto in prop_oneof![Just(PROTO_TCP), Just(PROTO_UDP)],
+                lan_ip in lan_host(),
+                lan_port in 1u16..,
+                remote_port in 1u16..,
+                request in proptest::collection::vec(any::<u8>(), 0..64),
+                reply in proptest::collection::vec(any::<u8>(), 0..64),
+            ) {
+                let wan_ip = Ipv4Addr::new(198, 51, 100, 1);
+                let remote_ip = Ipv4Addr::new(198, 51, 100, 2);
+                let nat = NatTable::new_standalone(wan_ip, Direction::AtoB, 40_000, 40_009);
+
+                let out = checksummed_frame(
+                    proto, (lan_ip, lan_port), (remote_ip, remote_port), &request,
+                );
+                prop_assert!(checksums_verify(&out, proto));
+                let PacketAction::Modify(translated) = run_ctx(&nat, Direction::AtoB, &out) else {
+                    return Err(TestCaseError::fail("outbound frame was not translated"));
+                };
+                let seen = parse_ipv4(&translated).unwrap();
+                let wan_port = seen.src_port.unwrap();
+                prop_assert_eq!(seen.src_ip, wan_ip);
+                prop_assert_eq!((seen.dst_ip, seen.dst_port), (remote_ip, Some(remote_port)));
+                prop_assert!((40_000..=40_009).contains(&wan_port));
+                prop_assert!(checksums_verify(&translated, proto));
+                prop_assert!(translated.ends_with(&request));
+                prop_assert_eq!(translated.len(), out.len());
+
+                let back = checksummed_frame(
+                    proto, (remote_ip, remote_port), (wan_ip, wan_port), &reply,
+                );
+                let PacketAction::Modify(restored) = run_ctx(&nat, Direction::BtoA, &back) else {
+                    return Err(TestCaseError::fail("reply did not match conntrack"));
+                };
+                let seen = parse_ipv4(&restored).unwrap();
+                prop_assert_eq!((seen.dst_ip, seen.dst_port), (lan_ip, Some(lan_port)));
+                prop_assert_eq!((seen.src_ip, seen.src_port), (remote_ip, Some(remote_port)));
+                prop_assert!(checksums_verify(&restored, proto));
+
+                let entries = nat.entries();
+                prop_assert_eq!(entries.len(), 1);
+                prop_assert_eq!(entries[0].packets, 2);
+            }
+
+            /// Distinct LAN flows to one remote endpoint never share a WAN port, each reply
+            /// reaches the flow that owns its port, and flows beyond the port range are refused.
+            #[test]
+            fn conntrack_mapping_is_a_bijection_within_the_port_range(
+                flows in proptest::collection::hash_set((lan_host(), 1u16..), 1..12),
+            ) {
+                let wan_ip = Ipv4Addr::new(198, 51, 100, 1);
+                let remote = (Ipv4Addr::new(198, 51, 100, 2), 443u16);
+                let nat = NatTable::new_standalone(wan_ip, Direction::AtoB, 50_000, 50_007);
+
+                let mut owners: HashMap<u16, (Ipv4Addr, u16)> = HashMap::new();
+                for &flow in &flows {
+                    let out = checksummed_frame(PROTO_UDP, flow, remote, b"x");
+                    match run_ctx(&nat, Direction::AtoB, &out) {
+                        PacketAction::Modify(translated) => {
+                            let wan_port = parse_ipv4(&translated).unwrap().src_port.unwrap();
+                            prop_assert!((50_000..=50_007).contains(&wan_port));
+                            prop_assert!(owners.insert(wan_port, flow).is_none());
+                        }
+                        PacketAction::Drop => prop_assert_eq!(owners.len(), 8),
+                        _ => return Err(TestCaseError::fail("unexpected NAT action")),
+                    }
+                }
+                prop_assert_eq!(owners.len(), flows.len().min(8));
+                prop_assert_eq!(nat.entries().len(), owners.len());
+
+                for (&wan_port, &flow) in &owners {
+                    let back = checksummed_frame(PROTO_UDP, remote, (wan_ip, wan_port), b"y");
+                    let PacketAction::Modify(restored) = run_ctx(&nat, Direction::BtoA, &back)
+                    else {
+                        return Err(TestCaseError::fail("reply did not match conntrack"));
+                    };
+                    let seen = parse_ipv4(&restored).unwrap();
+                    prop_assert_eq!((seen.dst_ip, seen.dst_port.unwrap()), flow);
+                }
+            }
+        }
     }
 }

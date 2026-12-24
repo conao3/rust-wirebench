@@ -17,7 +17,7 @@ const TTY_PORT: u32 = 1022;
 const TTY_VERSION: u16 = 1;
 const TTY_MAX_PAYLOAD: usize = 65535;
 const OPENED_SIZE: usize = 14;
-const MAX_CAPTURE_BYTES: usize = 16 << 20;
+const DEFAULT_MAX_CAPTURE_BYTES: usize = 16 << 20;
 
 const FRAME_OPEN: u8 = 1;
 const FRAME_DATA: u8 = 2;
@@ -41,13 +41,33 @@ impl ExitStatus {
 }
 
 /// Configuration for spawning a streaming process inside a node.
+///
+/// Build one with [`SpawnOptions::new`] or [`SpawnOptions::shell`] and chain the setters:
+///
+/// ```
+/// use wirebench::SpawnOptions;
+///
+/// let opts = SpawnOptions::new("cat", ["-"])
+///     .cwd("/tmp")
+///     .env("RUST_LOG", "debug")
+///     .close_stdin(false)
+///     .max_capture_bytes(1 << 20);
+/// assert!(!opts.close_stdin);
+/// ```
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct SpawnOptions {
     pub program: String,
     pub args: Vec<String>,
     pub cwd: Option<String>,
     pub user: Option<String>,
     pub env: BTreeMap<String, String>,
+    /// Per-stream capture ceiling: stdout and stderr each keep their most recent
+    /// `max_capture_bytes` bytes (default: 16 MiB).
+    pub max_capture_bytes: usize,
+    /// Close the guest process's stdin right after spawn (default: `true`). Set `false` to feed
+    /// it with [`GuestProcess::write_stdin`] and end it with [`GuestProcess::close_stdin`].
+    pub close_stdin: bool,
 }
 
 impl SpawnOptions {
@@ -61,11 +81,43 @@ impl SpawnOptions {
             cwd: None,
             user: Some("root".to_string()),
             env: BTreeMap::new(),
+            max_capture_bytes: DEFAULT_MAX_CAPTURE_BYTES,
+            close_stdin: true,
         }
     }
 
     pub fn shell(cmd: impl Into<String>) -> Self {
         Self::new("sh", ["-c", &cmd.into()])
+    }
+
+    /// Working directory inside the guest.
+    pub fn cwd(mut self, dir: impl Into<String>) -> Self {
+        self.cwd = Some(dir.into());
+        self
+    }
+
+    /// Guest user to run as (default: `root`).
+    pub fn user(mut self, user: impl Into<String>) -> Self {
+        self.user = Some(user.into());
+        self
+    }
+
+    /// Add one environment variable.
+    pub fn env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.env.insert(key.into(), value.into());
+        self
+    }
+
+    /// Per-stream capture ceiling in bytes.
+    pub fn max_capture_bytes(mut self, bytes: usize) -> Self {
+        self.max_capture_bytes = bytes;
+        self
+    }
+
+    /// Whether to close the guest process's stdin right after spawn.
+    pub fn close_stdin(mut self, close: bool) -> Self {
+        self.close_stdin = close;
+        self
     }
 }
 
@@ -226,9 +278,12 @@ impl GuestProcess {
             .map_err(|e| anyhow!("[{node_name}] kwtty write OPEN failed: {e}"))?;
 
         let pid = read_opened(&stream, deadline, &node_name)?;
-        // Close stdin immediately for non-interactive background services/clients
-        let eof = encode_frame(FRAME_STDIN_EOF, 0, &[])?;
-        let _ = stream.write_all_deadline(&eof, deadline);
+        // Non-interactive background services and clients get stdin closed immediately.
+        if opts.close_stdin {
+            let eof = encode_frame(FRAME_STDIN_EOF, 0, &[])?;
+            let _ = stream.write_all_deadline(&eof, deadline);
+        }
+        let max_capture_bytes = opts.max_capture_bytes;
 
         let shared = Arc::new((
             Mutex::new(ProcessState {
@@ -256,11 +311,11 @@ impl GuestProcess {
                             let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
                             match ftype {
                                 FRAME_DATA => {
-                                    st.stdout.append(&payload, MAX_CAPTURE_BYTES);
+                                    st.stdout.append(&payload, max_capture_bytes);
                                     cv.notify_all();
                                 }
                                 FRAME_STDERR => {
-                                    st.stderr.append(&payload, MAX_CAPTURE_BYTES);
+                                    st.stderr.append(&payload, max_capture_bytes);
                                     cv.notify_all();
                                 }
                                 FRAME_EXIT => {
@@ -323,14 +378,16 @@ impl GuestProcess {
         self.pid
     }
 
-    /// Snapshot of captured stdout text so far (bounded to the most recent 16 MiB).
+    /// Snapshot of captured stdout text so far (bounded to the most recent
+    /// [`SpawnOptions::max_capture_bytes`]).
     pub fn stdout(&self) -> String {
         let (lock, _) = &*self.shared;
         let st = lock.lock().unwrap_or_else(|e| e.into_inner());
         st.stdout.to_lossy_string()
     }
 
-    /// Snapshot of captured stderr text so far (bounded to the most recent 16 MiB).
+    /// Snapshot of captured stderr text so far (bounded to the most recent
+    /// [`SpawnOptions::max_capture_bytes`]).
     pub fn stderr(&self) -> String {
         let (lock, _) = &*self.shared;
         let st = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -465,6 +522,41 @@ impl GuestProcess {
             .map_err(|e| {
                 anyhow!(
                     "[{}:{}] send signal {sig} failed: {e}",
+                    self.node_name,
+                    self.program
+                )
+            })?;
+        Ok(())
+    }
+
+    /// Write `data` to the guest process's stdin. Requires
+    /// [`SpawnOptions::close_stdin`]`(false)`; a process spawned with stdin closed never reads it.
+    pub fn write_stdin(&self, data: &[u8]) -> Result<()> {
+        let deadline = deadline_after(Duration::from_secs(10));
+        for chunk in data.chunks(TTY_MAX_PAYLOAD) {
+            let frame = encode_frame(FRAME_DATA, 0, chunk)?;
+            self.stream
+                .write_all_deadline(&frame, deadline)
+                .map_err(|e| {
+                    anyhow!(
+                        "[{}:{}] write stdin failed: {e}",
+                        self.node_name,
+                        self.program
+                    )
+                })?;
+        }
+        Ok(())
+    }
+
+    /// Signal end-of-file on the guest process's stdin.
+    pub fn close_stdin(&self) -> Result<()> {
+        let frame = encode_frame(FRAME_STDIN_EOF, 0, &[])?;
+        let deadline = deadline_after(Duration::from_secs(2));
+        self.stream
+            .write_all_deadline(&frame, deadline)
+            .map_err(|e| {
+                anyhow!(
+                    "[{}:{}] close stdin failed: {e}",
                     self.node_name,
                     self.program
                 )

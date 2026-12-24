@@ -4,7 +4,7 @@
 //! `wasm_net` driver probes and creates `eth0` during boot), captures a [`RamSnapshot`] via
 //! `unkernel`'s `wasm_snapshot_point`, caches it in memory (`OnceLock`) AND atomically on disk
 //! under `~/.cache/unkernel-rs/wirebench/snapshots/`, and lets every test node restore via
-//! `RamSnapshot::restore_with_options` with its own fresh [`crate::fabric::FabricPort`].
+//! `RamSnapshot::restore_with_options` with its own fresh fabric port.
 
 use std::collections::HashMap;
 use std::fs;
@@ -23,7 +23,7 @@ use unkernel_rs::{
 const SNAPSHOT_SCHEMA: &str = "wirebench-v2-uk0.13";
 
 /// Boot-time MAC programmed into `eth0` inside the cached base snapshot.
-pub const SNAPSHOT_BASE_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x00, 0x00, 0x01];
+pub(crate) const SNAPSHOT_BASE_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x00, 0x00, 0x01];
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -38,7 +38,7 @@ pub fn snapshot_dir(cache_dir: Option<&Path>) -> PathBuf {
 
 /// Key identifying a cached base snapshot configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct SnapshotKey {
+pub(crate) struct SnapshotKey {
     pub distro: String,
     pub memory_mib: u32,
     pub cpus: u32,
@@ -78,14 +78,23 @@ impl SnapshotKey {
 
 /// Telemetry returned when acquiring a base snapshot.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct SnapshotAcquireInfo {
     pub origin: SnapshotOrigin,
     pub elapsed_ms: u64,
     pub path: PathBuf,
     pub compressed_bytes: Option<u64>,
+    /// Why the freshly built snapshot could not be written to `path`. The lab still runs from
+    /// the in-memory snapshot, but the next process has to rebuild it.
+    pub save_error: Option<String>,
+    /// Why an existing on-disk snapshot at `path` was unreadable and therefore deleted and
+    /// rebuilt.
+    pub discarded_cache: Option<String>,
 }
 
+/// Where a base snapshot came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SnapshotOrigin {
     MemoryCache,
     DiskCache,
@@ -162,8 +171,26 @@ impl Drop for TempFileGuard {
     }
 }
 
+/// Load or build the base snapshot for one guest configuration and report where it came from.
+///
+/// Call this ahead of a test run (as `cargo wirebench cache` does) so the first
+/// [`crate::LabBuilder::build`] restores from the on-disk cache instead of cold-booting.
+/// `cache_dir: None` uses the default `unkernel-rs` cache directory, `offline` forbids artifact
+/// downloads, and `rebuild` ignores any cached snapshot.
+pub fn warm_snapshot_cache(
+    distro: &str,
+    memory_mib: u32,
+    cpus: u32,
+    cache_dir: Option<&Path>,
+    offline: bool,
+    rebuild: bool,
+) -> Result<SnapshotAcquireInfo> {
+    acquire_base_snapshot(distro, memory_mib, cpus, cache_dir, offline, rebuild)
+        .map(|(_, info)| info)
+}
+
 /// Obtain a cached base [`RamSnapshot`] (with `eth0` initialized and idle) for fast node restores.
-pub fn acquire_base_snapshot(
+pub(crate) fn acquire_base_snapshot(
     distro: &str,
     memory_mib: u32,
     cpus: u32,
@@ -197,6 +224,8 @@ pub fn acquire_base_snapshot(
                 elapsed_ms: t0.elapsed().as_millis() as u64,
                 path,
                 compressed_bytes: None,
+                save_error: None,
+                discarded_cache: None,
             },
         ));
     }
@@ -219,6 +248,8 @@ pub fn acquire_base_snapshot(
                 elapsed_ms: t0.elapsed().as_millis() as u64,
                 path,
                 compressed_bytes: None,
+                save_error: None,
+                discarded_cache: None,
             },
         ));
     }
@@ -230,6 +261,7 @@ pub fn acquire_base_snapshot(
         ..preload_cfg
     };
 
+    let mut discarded_cache = None;
     // 2. Disk `.ukram` cache (~15-30 ms load, skips Linux boot across cargo test runs)
     if !rebuild && path.is_file() {
         match RamSnapshot::load_with_config(&path, &offline_cfg) {
@@ -247,15 +279,14 @@ pub fn acquire_base_snapshot(
                         elapsed_ms: t0.elapsed().as_millis() as u64,
                         path,
                         compressed_bytes: size,
+                        save_error: None,
+                        discarded_cache: None,
                     },
                 ));
             }
             Err(err) => {
-                // Corrupt or stale snapshot: log diagnostic and rebuild cleanly below.
-                eprintln!(
-                    "[wirebench] discarding unreadable snapshot {}: {err}",
-                    path.display()
-                );
+                // Corrupt or stale snapshot: record the diagnostic and rebuild cleanly below.
+                discarded_cache = Some(err.to_string());
                 let _ = fs::remove_file(&path);
             }
         }
@@ -296,15 +327,9 @@ pub fn acquire_base_snapshot(
     drop(vm);
 
     // Save atomically via temp file + rename so concurrent test processes never race.
-    let saved_bytes = match save_atomic(&snap, &path) {
-        Ok(size) => Some(size),
-        Err(err) => {
-            eprintln!(
-                "[wirebench] warning: failed to save base snapshot {}: {err}",
-                path.display()
-            );
-            None
-        }
+    let (saved_bytes, save_error) = match save_atomic(&snap, &path) {
+        Ok(size) => (Some(size), None),
+        Err(err) => (None, Some(format!("{err:#}"))),
     };
     let arc = Arc::new(snap);
     mem_cache()
@@ -319,6 +344,8 @@ pub fn acquire_base_snapshot(
             elapsed_ms: t0.elapsed().as_millis() as u64,
             path,
             compressed_bytes: saved_bytes,
+            save_error,
+            discarded_cache,
         },
     ))
 }
@@ -357,7 +384,7 @@ pub fn clear_snapshot_cache(cache_dir: Option<&Path>) -> Result<usize> {
     Ok(removed)
 }
 
-pub fn make_base_vm_config(key: &SnapshotKey, offline: bool) -> VmConfig {
+pub(crate) fn make_base_vm_config(key: &SnapshotKey, offline: bool) -> VmConfig {
     VmConfig {
         memory_mib: key.memory_mib,
         cpus: key.cpus,

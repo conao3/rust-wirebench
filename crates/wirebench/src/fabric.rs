@@ -46,7 +46,9 @@ pub enum PacketAction {
     Modify(Vec<u8>),
 }
 
-/// Metadata and raw Ethernet frame passed to [`Cable::on_packet`] callbacks.
+/// Metadata and raw Ethernet frame passed to [`Cable::on_packet`] and
+/// [`Cable::add_packet_filter`] callbacks.
+#[non_exhaustive]
 pub struct PacketContext<'a> {
     pub cable: &'a str,
     pub direction: Direction,
@@ -57,10 +59,28 @@ pub struct PacketContext<'a> {
     pub ipv4: Option<Ipv4Summary>,
 }
 
-pub type PacketFilterFn = Arc<dyn Fn(&PacketContext<'_>) -> PacketAction + Send + Sync>;
+pub(crate) type PacketFilterFn = Arc<dyn Fn(&PacketContext<'_>) -> PacketAction + Send + Sync>;
+
+/// Handle identifying one filter registered with [`Cable::add_packet_filter`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PacketFilterId(u64);
 
 /// Per-direction fault configuration on a [`Cable`].
+///
+/// Start from [`LinkFaults::new`] (or `default()`) and chain the setters:
+///
+/// ```
+/// use std::time::Duration;
+/// use wirebench::LinkFaults;
+///
+/// let faults = LinkFaults::new()
+///     .delay(Duration::from_millis(40))
+///     .drop_rate(0.01)
+///     .bandwidth_bytes_per_sec(Some(125_000));
+/// assert_eq!(faults.bandwidth_bytes_per_sec, Some(125_000));
+/// ```
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct LinkFaults {
     /// When `true`, all frames are dropped as if the cable were physically unplugged.
     pub cut: bool,
@@ -77,8 +97,9 @@ pub struct LinkFaults {
     /// When `true` and an IPv4 frame with DF=1 exceeds `mtu`, synthesize ICMP Type 3 Code 4
     /// ("Fragmentation Needed") back to the sender so Linux PMTUD triggers.
     pub icmp_frag_needed: bool,
-    /// Optional bandwidth ceiling in bytes/sec (adds serialization pacing delay).
-    pub bandwidth_bps: Option<u64>,
+    /// Optional bandwidth ceiling in **bytes** per second (adds serialization pacing delay).
+    /// A 1 Mbit/s link is `125_000`.
+    pub bandwidth_bytes_per_sec: Option<u64>,
 }
 
 impl Default for LinkFaults {
@@ -91,13 +112,69 @@ impl Default for LinkFaults {
             duplicate_rate: 0.0,
             mtu: None,
             icmp_frag_needed: false,
-            bandwidth_bps: None,
+            bandwidth_bytes_per_sec: None,
         }
+    }
+}
+
+impl LinkFaults {
+    /// Fault-free link: connected, no delay, loss, duplication, MTU limit, or bandwidth cap.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Drop every frame as if the cable were unplugged.
+    pub fn cut(mut self, cut: bool) -> Self {
+        self.cut = cut;
+        self
+    }
+
+    /// One-way propagation delay.
+    pub fn delay(mut self, delay: Duration) -> Self {
+        self.delay = delay;
+        self
+    }
+
+    /// Uniform random jitter applied around the delay.
+    pub fn jitter(mut self, jitter: Duration) -> Self {
+        self.jitter = jitter;
+        self
+    }
+
+    /// Packet drop probability in `0.0..=1.0`.
+    pub fn drop_rate(mut self, rate: f64) -> Self {
+        self.drop_rate = rate;
+        self
+    }
+
+    /// Packet duplication probability in `0.0..=1.0`.
+    pub fn duplicate_rate(mut self, rate: f64) -> Self {
+        self.duplicate_rate = rate;
+        self
+    }
+
+    /// L3 MTU limit in bytes (`None` removes the limit).
+    pub fn mtu(mut self, mtu: Option<usize>) -> Self {
+        self.mtu = mtu;
+        self
+    }
+
+    /// Answer oversized IPv4 DF=1 frames with ICMP "Fragmentation Needed".
+    pub fn icmp_frag_needed(mut self, enabled: bool) -> Self {
+        self.icmp_frag_needed = enabled;
+        self
+    }
+
+    /// Bandwidth ceiling in **bytes** per second (`None` removes the cap).
+    pub fn bandwidth_bytes_per_sec(mut self, bytes_per_sec: Option<u64>) -> Self {
+        self.bandwidth_bytes_per_sec = bytes_per_sec;
+        self
     }
 }
 
 /// Live counters for a [`Cable`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct CableStats {
     pub frames_a_to_b: u64,
     pub frames_b_to_a: u64,
@@ -107,6 +184,11 @@ pub struct CableStats {
     pub dropped_loss: u64,
     pub dropped_mtu: u64,
     pub dropped_filter: u64,
+    /// Frames discarded because the receiving node's RX queue or the fabric's delayed-delivery
+    /// queue was full.
+    pub dropped_queue_full: u64,
+    /// Frames discarded after traversing more virtual switches than the fabric hop limit.
+    pub dropped_hop_limit: u64,
     pub delayed_frames: u64,
     pub duplicated_frames: u64,
     pub icmp_frag_needed_sent: u64,
@@ -118,7 +200,12 @@ impl CableStats {
     }
 
     pub fn total_dropped(&self) -> u64 {
-        self.dropped_cut + self.dropped_loss + self.dropped_mtu + self.dropped_filter
+        self.dropped_cut
+            + self.dropped_loss
+            + self.dropped_mtu
+            + self.dropped_filter
+            + self.dropped_queue_full
+            + self.dropped_hop_limit
     }
 }
 
@@ -168,7 +255,8 @@ struct CableState {
     node_b: usize,
     faults_a_to_b: LinkFaults,
     faults_b_to_a: LinkFaults,
-    filter: Option<PacketFilterFn>,
+    filters: Vec<(PacketFilterId, PacketFilterFn)>,
+    next_filter_id: u64,
     nat_filter: Option<(Direction, PacketFilterFn)>,
     stats: CableStats,
     prng_state: u64,
@@ -318,6 +406,14 @@ fn sanitize_link_faults(mut faults: LinkFaults) -> LinkFaults {
 }
 
 /// Core in-process L2 virtual network fabric connecting all nodes and cables of a [`crate::Lab`].
+///
+/// All topology, fault, and queue state sits behind one mutex that is released before packet
+/// filters, guest interrupts, and onward switch forwarding run. One mutex is enough: with 8 node
+/// pairs contending on 4 host cores it moves about 430,000 frames/s, while 4 guest pairs running
+/// bulk TCP produce about 22,000 (`fabric_lock_contention_report` measures the former). Virtual switches run no spanning
+/// tree: [`crate::LabBuilder::validate`] rejects switch-to-switch cabling loops, and a frame that
+/// still crosses more than 8 switches is dropped and counted in
+/// [`CableStats::dropped_hop_limit`].
 pub struct Fabric {
     seed: u64,
     inner: Mutex<FabricInner>,
@@ -333,7 +429,7 @@ impl Drop for Fabric {
 }
 
 impl Fabric {
-    pub fn new(seed: u64) -> Arc<Self> {
+    pub(crate) fn new(seed: u64) -> Arc<Self> {
         Arc::new(Self {
             seed,
             inner: Mutex::new(FabricInner {
@@ -348,7 +444,7 @@ impl Fabric {
         })
     }
 
-    pub fn shutdown(&self) {
+    pub(crate) fn shutdown(&self) {
         if self.shutdown_flag.swap(true, Ordering::SeqCst) {
             return;
         }
@@ -366,7 +462,7 @@ impl Fabric {
                 ep.rx_queue.clear();
             }
             if let Some(pcap) = inner.pcap.as_mut() {
-                pcap.flush();
+                let _ = pcap.flush();
             }
         }
         let handle = self
@@ -382,19 +478,23 @@ impl Fabric {
         }
     }
 
-    pub fn attach_pcap(&self, file: File) -> std::io::Result<()> {
+    pub(crate) fn attach_pcap(&self, file: File) -> std::io::Result<()> {
         let writer = PcapNgWriter::new(file, "wirebench0")?;
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).pcap = Some(writer);
         Ok(())
     }
 
-    pub fn flush_pcap(&self) {
+    /// Flush the attached PCAPng capture, reporting the first write or flush error it has hit.
+    /// A fabric without a capture returns `Ok(())`.
+    pub fn flush_pcap(&self) -> std::io::Result<()> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(pcap) = inner.pcap.as_mut() {
-            pcap.flush();
+        match inner.pcap.as_mut() {
+            Some(pcap) => pcap.flush(),
+            None => Ok(()),
         }
     }
 
+    /// Total frames forwarded across all cables.
     pub fn total_frames(&self) -> u64 {
         self.total_frames.load(Ordering::Relaxed)
     }
@@ -440,7 +540,8 @@ impl Fabric {
             node_b,
             faults_a_to_b: LinkFaults::default(),
             faults_b_to_a: LinkFaults::default(),
-            filter: None,
+            filters: Vec::new(),
+            next_filter_id: 0,
             nat_filter: None,
             stats: CableStats::default(),
             prng_state: if cable_seed == 0 { 1 } else { cable_seed },
@@ -622,7 +723,12 @@ impl Fabric {
         mut frame: Vec<u8>,
         hop_depth: u8,
     ) {
-        if hop_depth > MAX_HOP_DEPTH || !(ETH_HDR_LEN..=65535).contains(&frame.len()) {
+        if !(ETH_HDR_LEN..=65535).contains(&frame.len()) {
+            return;
+        }
+        if hop_depth > MAX_HOP_DEPTH {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.cables[cable_id].stats.dropped_hop_limit += 1;
             return;
         }
         let Some((_, _, mut ethertype)) = parse_ethernet(&frame) else {
@@ -630,7 +736,7 @@ impl Fabric {
         };
 
         // Check `cut` before invoking filters and snapshot filter handles outside the mutex.
-        let (cable_name, src_name, dst_name, filter, nat_filter) = {
+        let (cable_name, src_name, dst_name, user_filters, nat_filter) = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if inner.cables[cable_id].faults(dir).cut {
                 inner.cables[cable_id].stats.dropped_cut += 1;
@@ -641,30 +747,29 @@ impl Fabric {
                 c.name.clone(),
                 inner.endpoints[src_id].name.clone(),
                 inner.endpoints[dst_id].name.clone(),
-                c.filter.clone(),
+                c.filters
+                    .iter()
+                    .map(|(_, cb)| Arc::clone(cb))
+                    .collect::<Vec<_>>(),
                 c.nat_filter.clone(),
             )
         };
 
         // Order NAT and user cable hooks so a user wire-tap on a NATted cable sees wire-side IPs:
-        // outbound (`dir == nat_outbound`): NAT translates LAN -> WAN first, then user filter runs;
-        // inbound (`dir != nat_outbound`): user filter sees WAN frame first, then NAT translates WAN -> LAN.
-        let mut hooks: [Option<PacketFilterFn>; 2] = [None, None];
-        match (nat_filter, filter) {
-            (Some((nat_out_dir, nat_cb)), Some(user_cb)) => {
-                if dir == nat_out_dir {
-                    hooks = [Some(nat_cb), Some(user_cb)];
-                } else {
-                    hooks = [Some(user_cb), Some(nat_cb)];
-                }
+        // outbound (`dir == nat_outbound`): NAT translates LAN -> WAN first, then user filters run;
+        // inbound (`dir != nat_outbound`): user filters see the WAN frame first, then NAT
+        // translates WAN -> LAN. User filters always run in registration order.
+        let mut hooks: Vec<PacketFilterFn> = user_filters;
+        if let Some((nat_out_dir, nat_cb)) = nat_filter {
+            if dir == nat_out_dir {
+                hooks.insert(0, nat_cb);
+            } else {
+                hooks.push(nat_cb);
             }
-            (Some((_, nat_cb)), None) => hooks[0] = Some(nat_cb),
-            (None, Some(user_cb)) => hooks[0] = Some(user_cb),
-            (None, None) => {}
         }
 
         let mut extra_delay = Duration::ZERO;
-        for cb in hooks.into_iter().flatten() {
+        for cb in hooks {
             let ipv4 = parse_ipv4(&frame);
             let ctx = PacketContext {
                 cable: &cable_name,
@@ -815,7 +920,7 @@ impl Fabric {
                     let base_ns = delay.as_nanos() as i128 + offset;
                     delay = Duration::from_nanos(base_ns.max(0) as u64);
                 }
-                if let Some(bps) = faults.bandwidth_bps
+                if let Some(bps) = faults.bandwidth_bytes_per_sec
                     && bps > 0
                 {
                     let serial_ns = ((frame.len() as u128) * 1_000_000_000u128) / (bps as u128);
@@ -873,10 +978,15 @@ impl Fabric {
             return;
         };
         let mut st = self.delayed.state.lock().unwrap_or_else(|e| e.into_inner());
-        if st.stopped
-            || st.heap.len() >= MAX_DELAYED_FRAMES
+        if st.stopped {
+            return;
+        }
+        if st.heap.len() >= MAX_DELAYED_FRAMES
             || frame.len() > MAX_DELAYED_BYTES.saturating_sub(st.bytes)
         {
+            drop(st);
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.cables[cable_id].stats.dropped_queue_full += 1;
             return;
         }
         if !st.started {
@@ -963,6 +1073,8 @@ impl Fabric {
                     if ep.rx_queue.len() < MAX_RX_QUEUE_FRAMES {
                         ep.rx_queue.push_back(delivered);
                         irq_to_raise = ep.raise_irq.clone();
+                    } else {
+                        inner.cables[ingress_cable_id].stats.dropped_queue_full += 1;
                     }
                 }
                 EndpointKind::Switch => {
@@ -1022,7 +1134,7 @@ impl Fabric {
 }
 
 /// Guest-side [`NetDevice`] implementation wiring one Linux VM's `eth0` into a [`Fabric`].
-pub struct FabricPort {
+pub(crate) struct FabricPort {
     fabric: Arc<Fabric>,
     endpoint_id: usize,
     logical_mac: [u8; 6],
@@ -1067,7 +1179,7 @@ impl NetDevice for FabricPort {
 /// Live handle to a virtual L2 Ethernet cable connecting two nodes (or a node and a virtual switch).
 ///
 /// Cheaply cloneable (`Arc`-backed) and thread-safe: tests can call `cut()`, `reconnect()`,
-/// `set_delay()`, `set_drop_rate()`, `set_mtu()`, or `on_packet()` live while guest binaries
+/// `set_delay()`, `set_drop_rate()`, `set_mtu()`, or `add_packet_filter()` live while guest binaries
 /// are communicating across the cable.
 #[derive(Clone)]
 pub struct Cable {
@@ -1172,12 +1284,24 @@ impl Cable {
         c.faults_b_to_a.icmp_frag_needed = true;
     }
 
-    /// Cap symmetric link bandwidth in bytes per second (e.g., `125_000` for ~1 Mbps).
-    pub fn set_bandwidth_bps(&self, bytes_per_sec: Option<u64>) {
+    /// Cap symmetric link bandwidth in **bytes** per second (`None` removes the cap).
+    ///
+    /// The unit is bytes, not bits: a 1 Mbit/s link is `Some(125_000)`.
+    pub fn set_bandwidth_bytes_per_sec(&self, bytes_per_sec: Option<u64>) {
         let mut inner = self.fabric.inner.lock().unwrap_or_else(|e| e.into_inner());
         let c = &mut inner.cables[self.cable_id];
-        c.faults_a_to_b.bandwidth_bps = bytes_per_sec;
-        c.faults_b_to_a.bandwidth_bps = bytes_per_sec;
+        c.faults_a_to_b.bandwidth_bytes_per_sec = bytes_per_sec;
+        c.faults_b_to_a.bandwidth_bytes_per_sec = bytes_per_sec;
+    }
+
+    /// Cap symmetric link bandwidth. Despite the `bps` suffix the argument is **bytes** per
+    /// second, exactly like [`Self::set_bandwidth_bytes_per_sec`].
+    #[deprecated(
+        since = "0.2.0",
+        note = "the argument is bytes per second, not bits; use `set_bandwidth_bytes_per_sec`"
+    )]
+    pub fn set_bandwidth_bps(&self, bytes_per_sec: Option<u64>) {
+        self.set_bandwidth_bytes_per_sec(bytes_per_sec);
     }
 
     /// Configure asymmetric faults for one direction (`Direction::AtoB` or `Direction::BtoA`).
@@ -1193,24 +1317,56 @@ impl Cable {
         }
     }
 
-    /// Reset all link faults (reconnect, zero delay/jitter/loss/MTU/bandwidth, clear user packet
-    /// filter). Any attached [`crate::NatTable`] remains active.
+    /// Reset all link faults (reconnect, zero delay/jitter/loss/MTU/bandwidth, remove every user
+    /// packet filter). Any attached [`crate::NatTable`] remains active.
     pub fn clear_faults(&self) {
         let mut inner = self.fabric.inner.lock().unwrap_or_else(|e| e.into_inner());
         let c = &mut inner.cables[self.cable_id];
         c.faults_a_to_b = LinkFaults::default();
         c.faults_b_to_a = LinkFaults::default();
-        c.filter = None;
+        c.filters.clear();
     }
 
-    /// Attach a custom Rust packet inspection/filter hook invoked for every L2 frame traversing
-    /// this cable.
+    /// Install `callback` as the only user packet filter on this cable, replacing every filter
+    /// registered earlier through `on_packet` or [`Self::add_packet_filter`].
     pub fn on_packet<F>(&self, callback: F)
     where
         F: Fn(&PacketContext<'_>) -> PacketAction + Send + Sync + 'static,
     {
         let mut inner = self.fabric.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.cables[self.cable_id].filter = Some(Arc::new(callback));
+        let c = &mut inner.cables[self.cable_id];
+        c.filters.clear();
+        Self::push_filter(c, Arc::new(callback));
+    }
+
+    /// Append `callback` to this cable's packet filter chain and return its handle.
+    ///
+    /// Filters run in registration order for every L2 frame traversing the cable. Each one sees
+    /// the frame as rewritten by the filters before it, `Delay` actions add up, and the first
+    /// `Drop` ends the chain.
+    pub fn add_packet_filter<F>(&self, callback: F) -> PacketFilterId
+    where
+        F: Fn(&PacketContext<'_>) -> PacketAction + Send + Sync + 'static,
+    {
+        let mut inner = self.fabric.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Self::push_filter(&mut inner.cables[self.cable_id], Arc::new(callback))
+    }
+
+    fn push_filter(cable: &mut CableState, callback: PacketFilterFn) -> PacketFilterId {
+        let id = PacketFilterId(cable.next_filter_id);
+        cable.next_filter_id += 1;
+        cable.filters.push((id, callback));
+        id
+    }
+
+    /// Remove one filter registered with [`Self::add_packet_filter`]. Returns `false` when the
+    /// handle is no longer registered on this cable.
+    pub fn remove_packet_filter(&self, id: PacketFilterId) -> bool {
+        let mut inner = self.fabric.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let filters = &mut inner.cables[self.cable_id].filters;
+        let before = filters.len();
+        filters.retain(|(existing, _)| *existing != id);
+        filters.len() != before
     }
 
     pub(crate) fn set_nat_filter<F>(&self, outbound_dir: Direction, callback: F)
@@ -1221,10 +1377,10 @@ impl Cable {
         inner.cables[self.cable_id].nat_filter = Some((outbound_dir, Arc::new(callback)));
     }
 
-    /// Remove any registered [`Cable::on_packet`] hook (preserving any attached [`crate::NatTable`]).
+    /// Remove every user packet filter (preserving any attached [`crate::NatTable`]).
     pub fn clear_packet_filter(&self) {
         let mut inner = self.fabric.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.cables[self.cable_id].filter = None;
+        inner.cables[self.cable_id].filters.clear();
     }
 
     /// Snapshot live frame and drop counters for this cable.
@@ -1366,6 +1522,144 @@ mod tests {
         assert_eq!(nat.entries().len(), 2);
     }
 
+    fn raw_frame(src_mac: [u8; 6], dst_mac: [u8; 6], len: usize) -> Vec<u8> {
+        let mut frame = vec![0u8; len];
+        frame[..6].copy_from_slice(&dst_mac);
+        frame[6..12].copy_from_slice(&src_mac);
+        frame[12..14].copy_from_slice(&0x88b5u16.to_be_bytes());
+        frame
+    }
+
+    #[test]
+    fn packet_filter_chain_runs_in_order_and_supports_removal_and_replacement() {
+        let fabric = Fabric::new(3);
+        let mac_a = [0x02, 0, 0, 0, 0, 1];
+        let mac_b = [0x02, 0, 0, 0, 0, 2];
+        let a = fabric.add_endpoint("a".into(), EndpointKind::Vm, mac_a, vec![]);
+        let b = fabric.add_endpoint("b".into(), EndpointKind::Vm, mac_b, vec![]);
+        let port_a = fabric.attach_vm_port(a, mac_a, Arc::new(|| {}));
+        let port_b = fabric.attach_vm_port(b, mac_b, Arc::new(|| {}));
+        let link = fabric.add_cable("link".into(), a, b);
+
+        // The first filter tags the payload, the second only sees tagged frames.
+        let tagger = link.add_packet_filter(|ctx| {
+            let mut frame = ctx.frame.to_vec();
+            frame[ETH_HDR_LEN] = 0x11;
+            PacketAction::Modify(frame)
+        });
+        let seen_by_second = Arc::new(AtomicU64::new(0));
+        let seen = Arc::clone(&seen_by_second);
+        let dropper = link.add_packet_filter(move |ctx| {
+            seen.store(u64::from(ctx.frame[ETH_HDR_LEN]), Ordering::Relaxed);
+            if ctx.frame.len() > 100 {
+                PacketAction::Drop
+            } else {
+                PacketAction::Forward
+            }
+        });
+        assert_ne!(tagger, dropper);
+
+        port_a.send_frame(&raw_frame(mac_a, mac_b, 60));
+        assert_eq!(port_b.recv_frame().unwrap()[ETH_HDR_LEN], 0x11);
+        assert_eq!(seen_by_second.load(Ordering::Relaxed), 0x11);
+        port_a.send_frame(&raw_frame(mac_a, mac_b, 200));
+        assert!(port_b.recv_frame().is_none());
+        assert_eq!(link.stats().dropped_filter, 1);
+
+        assert!(link.remove_packet_filter(tagger));
+        assert!(!link.remove_packet_filter(tagger));
+        port_a.send_frame(&raw_frame(mac_a, mac_b, 60));
+        assert_eq!(port_b.recv_frame().unwrap()[ETH_HDR_LEN], 0);
+
+        // `on_packet` replaces the whole chain, `clear_packet_filter` empties it.
+        link.on_packet(|_| PacketAction::Drop);
+        port_a.send_frame(&raw_frame(mac_a, mac_b, 60));
+        assert!(port_b.recv_frame().is_none());
+        assert_eq!(link.stats().dropped_filter, 2);
+        link.clear_packet_filter();
+        port_a.send_frame(&raw_frame(mac_a, mac_b, 200));
+        assert!(port_b.recv_frame().is_some());
+    }
+
+    #[test]
+    fn full_queues_and_hop_limit_are_counted_as_drops() {
+        let fabric = Fabric::new(5);
+        let mac_a = [0x02, 0, 0, 0, 0, 1];
+        let mac_b = [0x02, 0, 0, 0, 0, 2];
+        let a = fabric.add_endpoint("a".into(), EndpointKind::Vm, mac_a, vec![]);
+        let b = fabric.add_endpoint("b".into(), EndpointKind::Vm, mac_b, vec![]);
+        let port_a = fabric.attach_vm_port(a, mac_a, Arc::new(|| {}));
+        let _port_b = fabric.attach_vm_port(b, mac_b, Arc::new(|| {}));
+        let link = fabric.add_cable("link".into(), a, b);
+        let frame = raw_frame(mac_a, mac_b, 60);
+
+        // Nobody drains b's RX queue: frames beyond its capacity are counted, not lost silently.
+        for _ in 0..MAX_RX_QUEUE_FRAMES + 3 {
+            port_a.send_frame(&frame);
+        }
+        assert_eq!(link.stats().dropped_queue_full, 3);
+
+        // The delayed-delivery queue is bounded as well.
+        link.set_delay(Duration::from_secs(3600));
+        for _ in 0..MAX_DELAYED_FRAMES + 2 {
+            port_a.send_frame(&frame);
+        }
+        assert_eq!(link.stats().dropped_queue_full, 5);
+
+        fabric.traverse_cable(
+            link.cable_id,
+            a,
+            b,
+            Direction::AtoB,
+            frame,
+            MAX_HOP_DEPTH + 1,
+        );
+        let stats = link.stats();
+        assert_eq!(stats.dropped_hop_limit, 1);
+        assert_eq!(stats.total_dropped(), 6);
+        fabric.shutdown();
+    }
+
+    #[test]
+    fn bandwidth_cap_is_bytes_per_second_and_the_bps_alias_matches() {
+        let fabric = Fabric::new(9);
+        let a = fabric.add_endpoint("a".into(), EndpointKind::Vm, [0x02, 0, 0, 0, 0, 1], vec![]);
+        let b = fabric.add_endpoint("b".into(), EndpointKind::Vm, [0x02, 0, 0, 0, 0, 2], vec![]);
+        let link = fabric.add_cable("link".into(), a, b);
+        let caps = |fabric: &Fabric| {
+            let inner = fabric.inner.lock().unwrap();
+            let c = &inner.cables[link.cable_id];
+            (
+                c.faults_a_to_b.bandwidth_bytes_per_sec,
+                c.faults_b_to_a.bandwidth_bytes_per_sec,
+            )
+        };
+
+        link.set_bandwidth_bytes_per_sec(Some(125_000));
+        assert_eq!(caps(&fabric), (Some(125_000), Some(125_000)));
+        #[allow(deprecated)]
+        link.set_bandwidth_bps(Some(1_000));
+        assert_eq!(caps(&fabric), (Some(1_000), Some(1_000)));
+
+        link.set_direction_faults(
+            Direction::BtoA,
+            LinkFaults::new()
+                .cut(true)
+                .delay(Duration::from_millis(5))
+                .jitter(Duration::from_millis(1))
+                .duplicate_rate(0.5)
+                .mtu(Some(1400))
+                .icmp_frag_needed(true)
+                .bandwidth_bytes_per_sec(None),
+        );
+        assert_eq!(caps(&fabric), (Some(1_000), None));
+        let inner = fabric.inner.lock().unwrap();
+        let reverse = &inner.cables[link.cable_id].faults_b_to_a;
+        assert!(reverse.cut && reverse.icmp_frag_needed);
+        assert_eq!(reverse.mtu, Some(1400));
+        assert_eq!(reverse.delay, Duration::from_millis(5));
+    }
+
     #[test]
     fn six_series_switches_deliver_and_switch_pmtud_records_unicast_pcap() {
         let dir = tempfile::tempdir().unwrap();
@@ -1436,7 +1730,7 @@ mod tests {
         port_a.send_frame(&ipv6);
         assert_eq!(leg0.stats().dropped_mtu, 2);
 
-        fabric.flush_pcap();
+        fabric.flush_pcap().unwrap();
         let pcap_data = std::fs::read(&pcap_path).unwrap();
         assert!(pcap_data.windows(6).any(|w| w == b":pmtud"));
     }
@@ -1542,5 +1836,115 @@ mod tests {
         let inner = fabric.inner.lock().unwrap();
         assert_eq!(inner.cables[wan.cable_id].faults_a_to_b.drop_rate, 1.0);
         assert_eq!(inner.cables[wan.cable_id].faults_a_to_b.duplicate_rate, 0.0);
+    }
+
+    /// Reports fabric throughput with 1 to 8 isolated node pairs sending at once, to judge
+    /// whether the single `Fabric::inner` mutex limits a lab. Run it with:
+    /// `cargo test --release -p wirebench --lib fabric_lock_contention -- --ignored --nocapture`
+    #[test]
+    #[ignore = "measurement, not an assertion"]
+    fn fabric_lock_contention_report() {
+        const FRAMES_PER_PAIR: u32 = 200_000;
+        for pairs in [1u8, 2, 4, 8] {
+            let fabric = Fabric::new(1);
+            let ports: Vec<_> = (0..pairs)
+                .map(|pair| {
+                    let mac_a = [0x02, 0, 0, 0, 1, pair];
+                    let mac_b = [0x02, 0, 0, 0, 2, pair];
+                    let a =
+                        fabric.add_endpoint(format!("a{pair}"), EndpointKind::Vm, mac_a, vec![]);
+                    let b =
+                        fabric.add_endpoint(format!("b{pair}"), EndpointKind::Vm, mac_b, vec![]);
+                    fabric.add_cable(format!("link{pair}"), a, b);
+                    (
+                        fabric.attach_vm_port(a, mac_a, Arc::new(|| {})),
+                        fabric.attach_vm_port(b, mac_b, Arc::new(|| {})),
+                        raw_frame(mac_a, mac_b, 1514),
+                    )
+                })
+                .collect();
+            let started = Instant::now();
+            std::thread::scope(|scope| {
+                for (tx, rx, frame) in &ports {
+                    scope.spawn(move || {
+                        for _ in 0..FRAMES_PER_PAIR {
+                            tx.send_frame(frame);
+                            assert!(rx.recv_frame().is_some());
+                        }
+                    });
+                }
+            });
+            let elapsed = started.elapsed();
+            let frames = f64::from(FRAMES_PER_PAIR) * f64::from(pairs);
+            println!(
+                "pairs={pairs} total={:.0} kframes/s ({:.2} Gbit/s at 1514 B)",
+                frames / elapsed.as_secs_f64() / 1e3,
+                frames * 1514.0 * 8.0 / elapsed.as_secs_f64() / 1e9,
+            );
+        }
+    }
+
+    mod properties {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn subnet(ip: u32, prefix_len: u8) -> SubnetIp {
+            SubnetIp {
+                ip: Ipv4Addr::from(ip),
+                prefix_len,
+            }
+        }
+
+        proptest! {
+            /// `contains` agrees with comparing the leading `prefix_len` bits in 64-bit space.
+            #[test]
+            fn subnet_contains_compares_exactly_the_prefix_bits(
+                ip in any::<u32>(),
+                other in any::<u32>(),
+                prefix_len in 0u8..=32,
+            ) {
+                let host_bits = 32 - u32::from(prefix_len);
+                let expected = (u64::from(ip) >> host_bits) == (u64::from(other) >> host_bits);
+                prop_assert_eq!(subnet(ip, prefix_len).contains(Ipv4Addr::from(other)), expected);
+            }
+
+            /// The laws proved in `proofs/WirebenchProofs/Subnet.lean`, checked on the Rust code.
+            #[test]
+            fn subnet_contains_is_reflexive_symmetric_and_monotone_in_the_prefix(
+                ip in any::<u32>(),
+                flip in any::<u32>(),
+                long in 0u8..=32,
+                short in 0u8..=32,
+            ) {
+                let (short, long) = (short.min(long), short.max(long));
+                // Addresses that share a random number of leading bits with `ip`.
+                let other = ip ^ flip.checked_shr(u32::from(long)).unwrap_or(0);
+                prop_assert!(subnet(ip, long).contains(Ipv4Addr::from(ip)));
+                prop_assert!(subnet(ip, 0).contains(Ipv4Addr::from(flip)));
+                prop_assert_eq!(subnet(ip, 32).contains(Ipv4Addr::from(flip)), ip == flip);
+                prop_assert_eq!(
+                    subnet(ip, long).contains(Ipv4Addr::from(other)),
+                    subnet(other, long).contains(Ipv4Addr::from(ip))
+                );
+                prop_assert!(subnet(ip, long).contains(Ipv4Addr::from(other)));
+                prop_assert!(subnet(ip, short).contains(Ipv4Addr::from(other)));
+            }
+
+            /// The per-cable PRNG stays in `[0, 1)` and replays identically from one seed.
+            #[test]
+            fn cable_prng_is_deterministic_and_stays_in_the_unit_interval(seed in any::<u64>()) {
+                let draws = |seed: u64| -> Vec<f64> {
+                    let fabric = Fabric::new(seed);
+                    let a = fabric.add_endpoint("a".into(), EndpointKind::Vm, [2, 0, 0, 0, 0, 1], vec![]);
+                    let b = fabric.add_endpoint("b".into(), EndpointKind::Vm, [2, 0, 0, 0, 0, 2], vec![]);
+                    let link = fabric.add_cable("link".into(), a, b);
+                    let mut inner = fabric.inner.lock().unwrap();
+                    (0..32).map(|_| inner.cables[link.cable_id].next_f64()).collect()
+                };
+                let first = draws(seed);
+                prop_assert!(first.iter().all(|x| (0.0..1.0).contains(x)));
+                prop_assert_eq!(first, draws(seed));
+            }
+        }
     }
 }

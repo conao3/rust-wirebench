@@ -1,0 +1,5 @@
+name = "wirebench-proofs"
+defaultTargets = ["WirebenchProofs"]
+
+[[lean_lib]]
+name = "WirebenchProofs"

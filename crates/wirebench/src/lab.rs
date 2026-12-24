@@ -24,6 +24,7 @@ use crate::snapshot::{
 
 /// Detailed startup timing breakdown for benchmarking and diagnostics.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct LabTimings {
     pub used_snapshot: bool,
     pub snapshot_origin: Option<SnapshotOrigin>,
@@ -33,6 +34,8 @@ pub struct LabTimings {
     pub total_ms: u64,
     pub node_count: usize,
     pub cable_count: usize,
+    /// Full base snapshot acquisition report, including cache save and discard diagnostics.
+    pub snapshot: Option<SnapshotAcquireInfo>,
 }
 
 #[derive(Debug, Clone)]
@@ -40,14 +43,20 @@ struct NodeSpec {
     name: String,
     ips: Vec<SubnetIp>,
     gateway: Option<Ipv4Addr>,
-    routes: Vec<(String, Ipv4Addr)>,
+    routes: Vec<(SubnetIp, Ipv4Addr)>,
     mtu: Option<u32>,
     ip_forward: bool,
     mac: Option<[u8; 6]>,
     extra_hosts: Vec<(Ipv4Addr, String)>,
+    /// Input errors recorded by [`NodeBuilder`] and reported by [`LabBuilder::validate`].
+    errors: Vec<String>,
 }
 
 /// Fluent builder for configuring an individual Linux 7.x node inside [`LabBuilder`].
+///
+/// Setters never panic: malformed input is recorded on the node and reported by
+/// [`LabBuilder::validate`] (and therefore by [`LabBuilder::build`]) together with every other
+/// configuration problem.
 pub struct NodeBuilder {
     spec: NodeSpec,
 }
@@ -64,6 +73,7 @@ impl NodeBuilder {
                 ip_forward: false,
                 mac: None,
                 extra_hosts: Vec::new(),
+                errors: Vec::new(),
             },
         }
     }
@@ -71,30 +81,50 @@ impl NodeBuilder {
     /// Add an IPv4 CIDR address (e.g. `"10.0.0.1/24"`) to this node's `eth0`.
     /// Multiple calls assign multiple subnet addresses (useful for multi-homed routers).
     pub fn ip(mut self, cidr: &str) -> Self {
-        let parsed = parse_cidr(cidr).unwrap_or_else(|e| panic!("invalid CIDR {cidr:?}: {e}"));
-        self.spec.ips.push(parsed);
+        match parse_cidr(cidr) {
+            Ok(parsed) => self.spec.ips.push(parsed),
+            Err(e) => self
+                .spec
+                .errors
+                .push(format!("invalid CIDR {cidr:?}: {e:#}")),
+        }
         self
     }
 
     /// Set the default IPv4 gateway (`ip route replace default via <gw>`).
     pub fn gateway(mut self, gw: &str) -> Self {
-        let ip: Ipv4Addr = gw
-            .parse()
-            .unwrap_or_else(|e| panic!("invalid gateway IP {gw:?}: {e}"));
-        self.spec.gateway = Some(ip);
+        match gw.parse::<Ipv4Addr>() {
+            Ok(ip) => self.spec.gateway = Some(ip),
+            Err(e) => self
+                .spec
+                .errors
+                .push(format!("invalid gateway IP {gw:?}: {e}")),
+        }
         self
     }
 
     /// Add a static IPv4 route (e.g. `.route("10.20.0.0/24", "10.10.0.1")`).
+    /// The destination must be an IPv4 CIDR; use [`Self::gateway`] for the default route.
     pub fn route(mut self, dest_cidr: &str, via: &str) -> Self {
-        let via_ip: Ipv4Addr = via
-            .parse()
-            .unwrap_or_else(|e| panic!("invalid route next-hop {via:?}: {e}"));
-        self.spec.routes.push((dest_cidr.to_string(), via_ip));
+        let dest = parse_cidr(dest_cidr)
+            .map_err(|e| format!("invalid route destination {dest_cidr:?}: {e:#}"));
+        let via_ip = via
+            .parse::<Ipv4Addr>()
+            .map_err(|e| format!("invalid route next-hop {via:?}: {e}"));
+        match (dest, via_ip) {
+            (Ok(dest), Ok(via_ip)) => self.spec.routes.push((dest, via_ip)),
+            (dest, via_ip) => self
+                .spec
+                .errors
+                .extend(dest.err().into_iter().chain(via_ip.err())),
+        }
         self
     }
 
     /// Configure `eth0` link MTU inside the guest Linux kernel (default: 1500).
+    ///
+    /// [`LabBuilder::validate`] accepts `68..=65535` (the Linux IPv4 minimum up to the largest
+    /// Ethernet frame the fabric carries).
     pub fn mtu(mut self, mtu: u32) -> Self {
         self.spec.mtu = Some(mtu);
         self
@@ -114,10 +144,13 @@ impl NodeBuilder {
 
     /// Add an extra `/etc/hosts` mapping on this node.
     pub fn host_entry(mut self, ip: &str, hostname: impl Into<String>) -> Self {
-        let parsed: Ipv4Addr = ip
-            .parse()
-            .unwrap_or_else(|e| panic!("invalid host IP {ip:?}: {e}"));
-        self.spec.extra_hosts.push((parsed, hostname.into()));
+        match ip.parse::<Ipv4Addr>() {
+            Ok(parsed) => self.spec.extra_hosts.push((parsed, hostname.into())),
+            Err(e) => self
+                .spec
+                .errors
+                .push(format!("invalid host IP {ip:?}: {e}")),
+        }
         self
     }
 }
@@ -259,64 +292,125 @@ impl LabBuilder {
 
     /// Check the lab configuration without booting VMs, preloading artifacts, or
     /// creating a packet capture. Guest kernel configuration is checked by [`Self::build`].
+    ///
+    /// Every problem is collected before returning, so one call reports all of them: malformed
+    /// [`NodeBuilder`] input, VM resources, endpoint and cable names, link references, node MAC
+    /// and IPv4 address collisions, MTU range, and cabling loops between virtual switches.
     pub fn validate(&self) -> Result<()> {
+        let mut problems: Vec<String> = Vec::new();
         if self.nodes.is_empty() {
-            bail!("LabBuilder requires at least one node");
+            problems.push("LabBuilder requires at least one node".to_string());
         }
         if self.memory_mib == 0 || self.cpus == 0 {
-            bail!("LabBuilder requires nonzero guest memory and CPU count");
+            problems.push("LabBuilder requires nonzero guest memory and CPU count".to_string());
         }
-        if self.nodes.len() > 0xff_ffff {
-            bail!("LabBuilder supports at most {} nodes", 0xff_ffff);
+        if self.nodes.len() > MAX_NODES {
+            problems.push(format!("LabBuilder supports at most {MAX_NODES} nodes"));
         }
 
         let mut endpoints = HashSet::new();
         let mut mac_owners = HashMap::new();
+        let mut ip_owners: HashMap<Ipv4Addr, &str> = HashMap::new();
         for (idx, spec) in self.nodes.iter().enumerate() {
-            validate_hostname_token("node name", &spec.name)?;
+            problems.extend(
+                spec.errors
+                    .iter()
+                    .map(|error| format!("node {:?}: {error}", spec.name)),
+            );
+            problems.extend(validate_hostname_token("node name", &spec.name).err());
             for (_, hostname) in &spec.extra_hosts {
-                validate_hostname_token("extra_hosts hostname", hostname)?;
+                problems.extend(validate_hostname_token("extra_hosts hostname", hostname).err());
             }
             if !endpoints.insert(spec.name.as_str()) {
-                bail!("duplicate endpoint name {:?}", spec.name);
+                problems.push(format!("duplicate endpoint name {:?}", spec.name));
             }
             let mac = spec.mac.unwrap_or_else(|| allocate_mac(idx));
             if mac == [0; 6] || (mac[0] & 1) != 0 {
-                bail!(
+                problems.push(format!(
                     "node {:?} requires a nonzero unicast MAC, got {}",
                     spec.name,
                     format_mac(mac)
-                );
-            }
-            if let Some(previous) = mac_owners.insert(mac, spec.name.as_str()) {
-                bail!(
+                ));
+            } else if let Some(previous) = mac_owners.insert(mac, spec.name.as_str()) {
+                problems.push(format!(
                     "nodes {previous:?} and {:?} share MAC {}",
                     spec.name,
                     format_mac(mac)
-                );
+                ));
+            }
+            for subnet in &spec.ips {
+                match ip_owners.insert(subnet.ip, spec.name.as_str()) {
+                    Some(previous) if previous == spec.name => problems.push(format!(
+                        "node {:?} assigns IPv4 address {} more than once",
+                        spec.name, subnet.ip
+                    )),
+                    Some(previous) => problems.push(format!(
+                        "nodes {previous:?} and {:?} share IPv4 address {}",
+                        spec.name, subnet.ip
+                    )),
+                    None => {}
+                }
+            }
+            if let Some(mtu) = spec.mtu
+                && !(MIN_NODE_MTU..=MAX_NODE_MTU).contains(&mtu)
+            {
+                problems.push(format!(
+                    "node {:?} MTU {mtu} is outside {MIN_NODE_MTU}..={MAX_NODE_MTU}",
+                    spec.name
+                ));
             }
         }
+        let mut switch_ids: HashMap<&str, usize> = HashMap::new();
         for name in &self.switches {
             if !endpoints.insert(name) {
-                bail!("duplicate endpoint name {name:?}");
+                problems.push(format!("duplicate endpoint name {name:?}"));
             }
+            let next_id = switch_ids.len();
+            switch_ids.entry(name.as_str()).or_insert(next_id);
         }
 
+        // Virtual switches run no spanning tree, so a cycle of switch-to-switch cables (two
+        // parallel cables included) would multiply every flooded frame until the hop limit.
+        let mut switch_groups: Vec<usize> = (0..switch_ids.len()).collect();
         let mut cable_names = HashSet::new();
         for (name, a, b) in &self.cables {
             if !cable_names.insert(name) {
-                bail!("duplicate cable name {name:?}");
+                problems.push(format!("duplicate cable name {name:?}"));
             }
             for endpoint in [a, b] {
                 if !endpoints.contains(endpoint.as_str()) {
-                    bail!("cable {name:?} references unknown endpoint {endpoint:?}");
+                    problems.push(format!(
+                        "cable {name:?} references unknown endpoint {endpoint:?}"
+                    ));
                 }
             }
             if a == b {
-                bail!("cable {name:?} cannot connect endpoint {a:?} to itself");
+                problems.push(format!(
+                    "cable {name:?} cannot connect endpoint {a:?} to itself"
+                ));
+            } else if let (Some(&id_a), Some(&id_b)) =
+                (switch_ids.get(a.as_str()), switch_ids.get(b.as_str()))
+            {
+                let root_a = find_group(&mut switch_groups, id_a);
+                let root_b = find_group(&mut switch_groups, id_b);
+                if root_a == root_b {
+                    problems.push(format!(
+                        "cable {name:?} closes a loop between virtual switches {a:?} and {b:?}"
+                    ));
+                } else {
+                    switch_groups[root_a] = root_b;
+                }
             }
         }
-        Ok(())
+
+        match problems.len() {
+            0 => Ok(()),
+            1 => Err(anyhow!("{}", problems[0])),
+            count => Err(anyhow!(
+                "invalid lab configuration ({count} problems):\n  - {}",
+                problems.join("\n  - ")
+            )),
+        }
     }
 
     /// Boot (or restore from snapshot) all nodes in parallel, configure guest Linux networking,
@@ -508,6 +602,7 @@ impl LabBuilder {
             total_ms: t_total.elapsed().as_millis() as u64,
             node_count: nodes_map.len(),
             cable_count: cables_map.len(),
+            snapshot: snap_info,
         };
 
         Ok(Lab {
@@ -556,8 +651,8 @@ fn configure_guest_network(
     }
     for (dest, via) in &spec.routes {
         script.push_str(&format!(
-            "ip route replace {} via {via} dev eth0\n",
-            shell_quote(dest),
+            "ip route replace {}/{} via {via} dev eth0\n",
+            dest.ip, dest.prefix_len,
         ));
     }
     if spec.ip_forward {
@@ -658,8 +753,11 @@ impl Lab {
     }
 
     /// Flush any attached PCAPng capture file.
-    pub fn flush_pcap(&self) {
-        self.fabric.flush_pcap();
+    ///
+    /// Returns the first write or flush error the capture has hit; a lab without a capture
+    /// always returns `Ok(())`.
+    pub fn flush_pcap(&self) -> Result<()> {
+        self.fabric.flush_pcap().context("flush PCAPng capture")
     }
 
     /// Gracefully shut down all guest VMs and fabric background threads.
@@ -885,14 +983,29 @@ impl Node {
     }
 }
 
-fn validate_hostname_token(kind: &str, value: &str) -> Result<()> {
+const MAX_NODES: usize = 0xff_ffff;
+const MIN_NODE_MTU: u32 = 68;
+const MAX_NODE_MTU: u32 = 65_535;
+
+fn validate_hostname_token(kind: &str, value: &str) -> std::result::Result<(), String> {
     if value.is_empty() {
-        bail!("{kind} cannot be empty");
+        return Err(format!("{kind} cannot be empty"));
     }
     if value.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        bail!("invalid {kind} {value:?}: must not contain whitespace or control characters");
+        return Err(format!(
+            "invalid {kind} {value:?}: must not contain whitespace or control characters"
+        ));
     }
     Ok(())
+}
+
+/// Union-find root lookup with path halving.
+fn find_group(groups: &mut [usize], mut id: usize) -> usize {
+    while groups[id] != id {
+        groups[id] = groups[groups[id]];
+        id = groups[id];
+    }
+    id
 }
 
 fn shell_quote(value: &str) -> String {
@@ -1003,6 +1116,101 @@ mod tests {
             let err = builder.validate().unwrap_err();
             assert!(err.to_string().contains(expected), "{err}");
         }
+    }
+
+    #[test]
+    fn node_builder_input_errors_are_reported_together_by_validate() {
+        let builder = Lab::builder()
+            .node("client", |n| {
+                n.ip("10.0.0.300/24")
+                    .ip("10.0.0.2")
+                    .gateway("not-an-ip")
+                    .route("10.20.0.0/40", "10.0.0.1")
+                    .route("10.30.0.0/24", "nowhere")
+                    .host_entry("999.0.0.1", "api")
+                    .mtu(67)
+            })
+            .node("server", |n| n.ip("10.0.0.3/24").mtu(65_536))
+            .cable("link", "client", "missing");
+        let message = builder.validate().unwrap_err().to_string();
+        assert!(message.starts_with("invalid lab configuration (9 problems):"));
+        for expected in [
+            "node \"client\": invalid CIDR \"10.0.0.300/24\"",
+            "node \"client\": invalid CIDR \"10.0.0.2\"",
+            "node \"client\": invalid gateway IP \"not-an-ip\"",
+            "node \"client\": invalid route destination \"10.20.0.0/40\"",
+            "node \"client\": invalid route next-hop \"nowhere\"",
+            "node \"client\": invalid host IP \"999.0.0.1\"",
+            "node \"client\" MTU 67 is outside 68..=65535",
+            "node \"server\" MTU 65536 is outside 68..=65535",
+            "cable \"link\" references unknown endpoint \"missing\"",
+        ] {
+            assert!(message.contains(expected), "{expected} not in {message}");
+        }
+        assert_eq!(builder.build().err().unwrap().to_string(), message);
+
+        Lab::builder()
+            .node("edge", |n| {
+                n.ip("10.0.0.2/24")
+                    .mtu(68)
+                    .route("10.20.0.0/16", "10.0.0.1")
+            })
+            .node("jumbo", |n| n.ip("10.0.0.3/24").mtu(65_535))
+            .validate()
+            .unwrap();
+    }
+
+    #[test]
+    fn refuses_duplicate_ipv4_addresses_across_and_within_nodes() {
+        let across = Lab::builder()
+            .node("a", |n| n.ip("10.0.0.2/24"))
+            .router("b", |n| n.ip("10.1.0.1/24").ip("10.0.0.2/16"));
+        assert!(
+            across
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("nodes \"a\" and \"b\" share IPv4 address 10.0.0.2")
+        );
+        let within = Lab::builder().node("a", |n| n.ip("10.0.0.2/24").ip("10.0.0.2/24"));
+        assert!(
+            within
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("node \"a\" assigns IPv4 address 10.0.0.2 more than once")
+        );
+    }
+
+    #[test]
+    fn refuses_switch_loops_and_accepts_switch_trees() {
+        let switches = || {
+            Lab::builder()
+                .node("host", |n| n.ip("10.0.0.2/24"))
+                .switch("s1")
+                .switch("s2")
+                .switch("s3")
+                .cable("access", "host", "s1")
+                .cable("t12", "s1", "s2")
+                .cable("t23", "s2", "s3")
+        };
+        switches().validate().unwrap();
+        // A node may reach two switches: it does not bridge frames between its cables.
+        switches().cable("backup", "host", "s3").validate().unwrap();
+
+        let ring = switches().cable("t31", "s3", "s1").validate().unwrap_err();
+        assert!(
+            ring.to_string()
+                .contains("cable \"t31\" closes a loop between virtual switches \"s3\" and \"s1\""),
+            "{ring}"
+        );
+        let parallel = switches().cable("t12b", "s2", "s1").validate().unwrap_err();
+        assert!(
+            parallel
+                .to_string()
+                .contains("cable \"t12b\" closes a loop"),
+            "{parallel}"
+        );
     }
 
     #[test]

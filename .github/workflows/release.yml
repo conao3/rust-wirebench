@@ -35,6 +35,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:
+      actions: read
       contents: read
     outputs:
       version: ${{ steps.version.outputs.version }}
@@ -43,6 +44,16 @@ jobs:
         run: |
           if [[ "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]]; then
             echo "::error::Dispatch the release workflow from $DEFAULT_BRANCH."
+            exit 1
+          fi
+      - name: Require a successful CI run for this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          passed=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&branch=$DEFAULT_BRANCH&status=success" \
+            --jq '[.workflow_runs[] | select(.event == "push" or .event == "workflow_dispatch")] | length')
+          if [[ "$passed" == 0 ]]; then
+            echo "::error::CI has not succeeded for $GITHUB_SHA. Wait for it, or run: gh workflow run ci.yml --ref $DEFAULT_BRANCH"
             exit 1
           fi
       - uses: actions/checkout@v7.0.1
@@ -135,7 +146,7 @@ jobs:
 
   publish:
     name: Publish to crates.io
-    needs: [check, tag]
+    needs: [check, tag, build-binaries]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -210,6 +221,18 @@ jobs:
             os: ubuntu-24.04-arm
             ext: ""
             pkg_fmt: tgz
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+            ext: ""
+            pkg_fmt: tgz
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+            ext: ""
+            pkg_fmt: tgz
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            ext: ""
+            pkg_fmt: tgz
           - target: aarch64-apple-darwin
             os: macos-latest
             ext: ""
@@ -227,6 +250,11 @@ jobs:
         run: rustup toolchain install
       - name: Add the Rust target
         run: rustup target add ${{ matrix.target }}
+      - name: Install the musl C toolchain
+        if: endsWith(matrix.target, '-linux-musl')
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
       - name: Build release binary
         run: cargo build --locked --release --target ${{ matrix.target }} --bin cargo-wirebench
       - name: Package archive (tgz)
@@ -268,7 +296,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
+      attestations: write
       contents: write
+      id-token: write
     steps:
       - uses: actions/download-artifact@v8.0.2
         with:
@@ -279,6 +309,10 @@ jobs:
         run: |
           cat artifacts/*.sha256 | sort > artifacts/SHA256SUMS.txt
           rm -f artifacts/*.sha256
+      - name: Attest build provenance
+        uses: actions/attest@v4.2.2
+        with:
+          subject-path: artifacts/*
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}

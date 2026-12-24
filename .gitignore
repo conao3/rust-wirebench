@@ -1,4 +1,5 @@
 /target
+/proofs/.lake/
 /examples/reconnecting-app/target
 *.pcapng
 *.ukram

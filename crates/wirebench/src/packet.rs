@@ -25,6 +25,7 @@ const MAX_PCAP_OPT_BYTES: usize = 4096;
 
 /// Parsed IPv4 + L4 header summary for packet inspection callbacks (`on_packet`).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Ipv4Summary {
     pub src_ip: Ipv4Addr,
     pub dst_ip: Ipv4Addr,
@@ -33,12 +34,21 @@ pub struct Ipv4Summary {
     pub total_len: u16,
     pub ihl_bytes: usize,
     pub dont_fragment: bool,
+    /// IPv4 MF flag: more fragments of this datagram follow.
+    pub more_fragments: bool,
+    /// IPv4 fragment offset in 8-byte units (`0` for unfragmented datagrams and first fragments).
+    pub fragment_offset: u16,
     pub src_port: Option<u16>,
     pub dst_port: Option<u16>,
     pub tcp_flags: Option<u8>,
 }
 
 impl Ipv4Summary {
+    /// `true` for any fragment of a fragmented datagram (first, middle, or last).
+    pub fn is_fragment(&self) -> bool {
+        self.more_fragments || self.fragment_offset != 0
+    }
+
     pub fn is_tcp(&self) -> bool {
         self.protocol == PROTO_TCP
     }
@@ -70,6 +80,7 @@ impl Ipv4Summary {
 
 /// Parsed IPv4-over-Ethernet ARP packet summary.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ArpSummary {
     pub opcode: u16,
     pub sender_mac: [u8; 6],
@@ -112,6 +123,7 @@ pub fn parse_ipv4(frame: &[u8]) -> Option<Ipv4Summary> {
     }
     let flags_frag = u16::from_be_bytes([ip[6], ip[7]]);
     let dont_fragment = (flags_frag & 0x4000) != 0;
+    let more_fragments = (flags_frag & 0x2000) != 0;
     let frag_offset = flags_frag & 0x1fff;
     let ttl = ip[8];
     let protocol = ip[9];
@@ -145,6 +157,8 @@ pub fn parse_ipv4(frame: &[u8]) -> Option<Ipv4Summary> {
         total_len,
         ihl_bytes,
         dont_fragment,
+        more_fragments,
+        fragment_offset: frag_offset,
         src_port,
         dst_port,
         tcp_flags,
@@ -201,7 +215,7 @@ pub(crate) fn is_icmp_error_type(icmp_type: u8) -> bool {
 
 /// Synthesize an RFC 1191 ICMPv4 Type 3 Code 4 ("Fragmentation Needed and DF Set") frame
 /// directed back to the sender of `orig_frame`, allowing real Linux Path MTU Discovery (PMTUD).
-pub fn build_icmp_frag_needed(
+pub(crate) fn build_icmp_frag_needed(
     orig_frame: &[u8],
     responder_mac: [u8; 6],
     responder_ip: Ipv4Addr,
@@ -292,7 +306,7 @@ pub fn build_icmp_frag_needed(
 
 /// Rewrite source/ARP sender MAC from `from_mac` to `to_mac` on TX frames if the guest's
 /// `eth0` kept a snapshot MAC different from its logical node MAC.
-pub fn rewrite_tx_mac(frame: &[u8], from_mac: [u8; 6], to_mac: [u8; 6]) -> Vec<u8> {
+pub(crate) fn rewrite_tx_mac(frame: &[u8], from_mac: [u8; 6], to_mac: [u8; 6]) -> Vec<u8> {
     let mut out = frame.to_vec();
     if from_mac == to_mac || out.len() < ETH_HDR_LEN {
         return out;
@@ -312,7 +326,7 @@ pub fn rewrite_tx_mac(frame: &[u8], from_mac: [u8; 6], to_mac: [u8; 6]) -> Vec<u
 
 /// Rewrite destination/ARP target MAC from `from_mac` to `to_mac` on RX frames when the guest's
 /// `eth0` kept a snapshot MAC different from its logical node MAC.
-pub fn rewrite_rx_mac(frame: &[u8], from_mac: [u8; 6], to_mac: [u8; 6]) -> Vec<u8> {
+pub(crate) fn rewrite_rx_mac(frame: &[u8], from_mac: [u8; 6], to_mac: [u8; 6]) -> Vec<u8> {
     let mut out = frame.to_vec();
     if from_mac == to_mac || out.len() < ETH_HDR_LEN {
         return out;
@@ -342,9 +356,11 @@ fn truncate_utf8(value: &str, max_bytes: usize) -> &str {
 }
 
 /// Zero-dependency Wireshark-compatible PCAPng writer (SHB + Ethernet IDB + EPB).
-pub struct PcapNgWriter {
+///
+/// The first write or flush failure stops the capture; [`Self::flush`] keeps reporting it.
+pub(crate) struct PcapNgWriter {
     file: BufWriter<File>,
-    broken: bool,
+    error: Option<std::io::Error>,
 }
 
 impl PcapNgWriter {
@@ -382,14 +398,11 @@ impl PcapNgWriter {
         idb.extend_from_slice(&idb_len.to_le_bytes());
         file.write_all(&idb)?;
         file.flush()?;
-        Ok(Self {
-            file,
-            broken: false,
-        })
+        Ok(Self { file, error: None })
     }
 
     pub fn write_packet(&mut self, frame: &[u8], comment: &str) {
-        if self.broken {
+        if self.error.is_some() {
             return;
         }
         let now_us = SystemTime::now()
@@ -432,17 +445,20 @@ impl PcapNgWriter {
         }
 
         epb.extend_from_slice(&epb_len.to_le_bytes());
-        if self.file.write_all(&epb).is_err() {
-            self.broken = true;
+        if let Err(error) = self.file.write_all(&epb) {
+            self.error = Some(error);
         }
     }
 
-    pub fn flush(&mut self) {
-        if self.broken {
-            return;
+    pub fn flush(&mut self) -> std::io::Result<()> {
+        if self.error.is_none()
+            && let Err(error) = self.file.flush()
+        {
+            self.error = Some(error);
         }
-        if self.file.flush().is_err() {
-            self.broken = true;
+        match &self.error {
+            Some(error) => Err(std::io::Error::new(error.kind(), error.to_string())),
+            None => Ok(()),
         }
     }
 }
@@ -570,6 +586,17 @@ mod tests {
         let parsed_frag = parse_ipv4(&non_init_frag).unwrap();
         assert_eq!(parsed_frag.src_port, None);
         assert_eq!(parsed_frag.dst_port, None);
+        assert_eq!(parsed_frag.fragment_offset, 1);
+        assert!(!parsed_frag.more_fragments && parsed_frag.is_fragment());
+        assert!(!parsed.is_fragment() && parsed.dont_fragment);
+
+        // First fragment (MF=1, offset 0) keeps its L4 header and reports the MF flag
+        let mut first_frag = frame.clone();
+        first_frag[20..22].copy_from_slice(&0x2000u16.to_be_bytes());
+        let parsed_first = parse_ipv4(&first_frag).unwrap();
+        assert!(parsed_first.more_fragments && parsed_first.is_fragment());
+        assert_eq!(parsed_first.fragment_offset, 0);
+        assert_eq!(parsed_first.src_port, Some(1234));
 
         // 4. Truncated frame (ip.len() < total_len) is rejected
         let mut truncated = frame[..ETH_HDR_LEN + 30].to_vec();
@@ -624,7 +651,7 @@ mod tests {
             let pkt = vec![0x42u8; len];
             writer.write_packet(&pkt, &long_utf8);
         }
-        writer.flush();
+        writer.flush().unwrap();
 
         let bytes = std::fs::read(&path).unwrap();
         let mut pos = 0usize;
@@ -642,5 +669,171 @@ mod tests {
             pos += blen;
         }
         assert_eq!(block_types, vec![0x0a0d_0d0a, 1, 6, 6, 6, 6, 6, 6]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pcapng_writer_keeps_reporting_the_first_write_error() {
+        let full = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .unwrap();
+        // The header fits in the buffer but cannot reach the device.
+        assert!(PcapNgWriter::new(full, "wirebench0").is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = File::create(dir.path().join("ok.pcapng")).unwrap();
+        let mut writer = PcapNgWriter::new(file, "wirebench0").unwrap();
+        writer.flush().unwrap();
+        writer.error = Some(std::io::Error::other("disk full"));
+        writer.write_packet(&[0u8; 60], "ignored");
+        let first = writer.flush().unwrap_err();
+        assert_eq!(first.to_string(), "disk full");
+        assert_eq!(writer.flush().unwrap_err().to_string(), "disk full");
+    }
+
+    mod properties {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn bytes(max: usize) -> impl Strategy<Value = Vec<u8>> {
+            proptest::collection::vec(any::<u8>(), 0..max)
+        }
+
+        /// RFC 1071 by definition: the one's complement of the one's complement sum.
+        fn reference_checksum(data: &[u8]) -> u16 {
+            let mut sum = 0u64;
+            for pair in data.chunks(2) {
+                sum += (u64::from(pair[0]) << 8) | u64::from(*pair.get(1).unwrap_or(&0));
+            }
+            let folded = match sum % 0xffff {
+                0 if sum != 0 => 0xffff,
+                rest => rest,
+            };
+            !(folded as u16)
+        }
+
+        proptest! {
+            #[test]
+            fn parsers_and_builders_accept_arbitrary_bytes(
+                mut frame in bytes(256),
+                ethertype in prop_oneof![Just(None), Just(Some(ETH_IP)), Just(Some(ETH_ARP))],
+                mtu in any::<u16>(),
+            ) {
+                if let Some(ethertype) = ethertype
+                    && frame.len() >= ETH_HDR_LEN
+                {
+                    frame[12..14].copy_from_slice(&ethertype.to_be_bytes());
+                }
+                let mac_a = [2, 0, 0, 0, 0, 1];
+                let mac_b = [2, 0, 0, 0, 0, 2];
+                prop_assert_eq!(parse_ethernet(&frame).is_some(), frame.len() >= ETH_HDR_LEN);
+                if let Some(ip) = parse_ipv4(&frame) {
+                    prop_assert!(ip.ihl_bytes >= 20 && ip.ihl_bytes <= ip.total_len as usize);
+                    prop_assert!(ETH_HDR_LEN + ip.total_len as usize <= frame.len());
+                    prop_assert!(ip.fragment_offset < 0x2000);
+                    if ip.fragment_offset != 0 {
+                        prop_assert!(ip.src_port.is_none() && ip.tcp_flags.is_none());
+                    }
+                }
+                let _ = parse_arp(&frame);
+                prop_assert_eq!(rewrite_tx_mac(&frame, mac_a, mac_b).len(), frame.len());
+                prop_assert_eq!(rewrite_rx_mac(&frame, mac_a, mac_b).len(), frame.len());
+                prop_assert_eq!(rewrite_tx_mac(&frame, mac_a, mac_a), frame.clone());
+                if let Some(icmp) =
+                    build_icmp_frag_needed(&frame, mac_a, Ipv4Addr::new(10, 0, 0, 1), mtu)
+                {
+                    let reply = parse_ipv4(&icmp).expect("synthesized ICMP error parses");
+                    prop_assert!(reply.is_icmp() && !reply.is_fragment());
+                    prop_assert_eq!(reply.dst_ip, parse_ipv4(&frame).unwrap().src_ip);
+                    prop_assert_eq!(internet_checksum(&icmp[ETH_HDR_LEN..ETH_HDR_LEN + 20]), 0);
+                    prop_assert_eq!(internet_checksum(&icmp[ETH_HDR_LEN + 20..]), 0);
+                    prop_assert_eq!(&icmp[ETH_HDR_LEN + 26..ETH_HDR_LEN + 28], &mtu.to_be_bytes());
+                    prop_assert!(icmp.len() <= ETH_HDR_LEN + 576);
+                }
+            }
+
+            #[test]
+            fn checksum_matches_the_rfc_1071_definition(data in bytes(200)) {
+                prop_assert_eq!(internet_checksum(&data), reference_checksum(&data));
+            }
+
+            #[test]
+            fn data_followed_by_its_checksum_sums_to_zero(
+                words in proptest::collection::vec(any::<u16>(), 0..100),
+            ) {
+                let mut data: Vec<u8> = words.iter().flat_map(|w| w.to_be_bytes()).collect();
+                let checksum = internet_checksum(&data);
+                data.extend_from_slice(&checksum.to_be_bytes());
+                prop_assert_eq!(internet_checksum(&data), 0);
+            }
+
+            #[test]
+            fn checksum_is_independent_of_16_bit_word_order(
+                words in proptest::collection::vec(any::<u16>(), 0..64),
+            ) {
+                let forward: Vec<u8> = words.iter().flat_map(|w| w.to_be_bytes()).collect();
+                let reverse: Vec<u8> = words.iter().rev().flat_map(|w| w.to_be_bytes()).collect();
+                prop_assert_eq!(internet_checksum(&forward), internet_checksum(&reverse));
+            }
+
+            #[test]
+            fn parse_ipv4_reads_back_every_generated_header_field(
+                src in any::<u32>(),
+                dst in any::<u32>(),
+                ttl in any::<u8>(),
+                udp in any::<bool>(),
+                flags in 0u16..4,
+                fragment_offset in 0u16..0x2000,
+                option_words in 0usize..=10,
+                ports in any::<(u16, u16)>(),
+                payload in bytes(64),
+                l2_padding in 0usize..32,
+            ) {
+                let ihl = 20 + option_words * 4;
+                let mut l4 = Vec::new();
+                l4.extend_from_slice(&ports.0.to_be_bytes());
+                l4.extend_from_slice(&ports.1.to_be_bytes());
+                l4.extend_from_slice(&[0; 9]);
+                l4.push(TCP_SYN | TCP_ACK);
+                l4.extend_from_slice(&payload);
+                let total_len = (ihl + l4.len()) as u16;
+                let flags_frag = ((flags & 0b11) << 13) | fragment_offset;
+
+                let mut frame = vec![0u8; ETH_HDR_LEN];
+                frame[12..14].copy_from_slice(&ETH_IP.to_be_bytes());
+                frame.push(0x40 | (ihl / 4) as u8);
+                frame.push(0);
+                frame.extend_from_slice(&total_len.to_be_bytes());
+                frame.extend_from_slice(&[0, 0]);
+                frame.extend_from_slice(&flags_frag.to_be_bytes());
+                frame.push(ttl);
+                frame.push(if udp { PROTO_UDP } else { PROTO_TCP });
+                frame.extend_from_slice(&[0, 0]);
+                frame.extend_from_slice(&src.to_be_bytes());
+                frame.extend_from_slice(&dst.to_be_bytes());
+                frame.resize(ETH_HDR_LEN + ihl, 1);
+                frame.extend_from_slice(&l4);
+                frame.resize(frame.len() + l2_padding, 0xee);
+
+                let parsed = parse_ipv4(&frame).expect("well-formed IPv4 frame parses");
+                prop_assert_eq!(parsed.src_ip, Ipv4Addr::from(src));
+                prop_assert_eq!(parsed.dst_ip, Ipv4Addr::from(dst));
+                prop_assert_eq!((parsed.ttl, parsed.total_len, parsed.ihl_bytes), (ttl, total_len, ihl));
+                prop_assert_eq!(parsed.dont_fragment, flags & 0b10 != 0);
+                prop_assert_eq!(parsed.more_fragments, flags & 0b01 != 0);
+                prop_assert_eq!(parsed.fragment_offset, fragment_offset);
+                prop_assert_eq!(parsed.is_udp(), udp);
+                if fragment_offset == 0 {
+                    prop_assert_eq!((parsed.src_port, parsed.dst_port), (Some(ports.0), Some(ports.1)));
+                    prop_assert_eq!(parsed.is_tcp_syn() && parsed.is_tcp_ack(), !udp);
+                } else {
+                    prop_assert_eq!((parsed.src_port, parsed.dst_port, parsed.tcp_flags), (None, None, None));
+                }
+                // Cutting the frame anywhere inside the datagram must reject it.
+                let cut = ETH_HDR_LEN + (total_len as usize) - 1;
+                prop_assert!(parse_ipv4(&frame[..cut]).is_none());
+            }
+        }
     }
 }

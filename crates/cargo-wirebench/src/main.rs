@@ -5,8 +5,7 @@ use std::process::Command;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use wirebench::binary::command_exists;
-use wirebench::snapshot::snapshot_dir;
-use wirebench::{GUEST_TARGET, clear_snapshot_cache};
+use wirebench::{GUEST_TARGET, clear_snapshot_cache, snapshot_dir, warm_snapshot_cache};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -40,6 +39,7 @@ struct WirebenchArgs {
 #[derive(Debug, Subcommand)]
 enum WirebenchCommand {
     /// Check Rust aarch64-unknown-linux-musl target, cross-linker, and unkernel-rs cache status
+    /// (exits 1 when rustc, the guest target, or every cross-linker is missing)
     Doctor,
     /// Warm or clear the cached Linux 7.x base `.ukram` live-RAM snapshot
     Cache {
@@ -117,53 +117,110 @@ fn main() -> Result<()> {
     }
 }
 
-fn cmd_doctor() -> Result<()> {
-    println!("=== cargo-wirebench doctor ===");
-    let rustc_vv = Command::new("rustc")
-        .arg("-vV")
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
-    let rustc_v = rustc_vv
-        .as_deref()
-        .and_then(|s| s.lines().next())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("NOT FOUND");
-    println!("rustc:            {rustc_v}");
+const LINKER_ENV: &str = "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER";
 
-    let host_triple = rustc_vv.as_deref().and_then(parse_rustc_host_triple);
-    let sysroot = Command::new("rustc")
-        .args(["--print", "sysroot"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()));
-    let has_musl_target = sysroot
-        .as_ref()
-        .is_some_and(|sr| sr.join("lib").join("rustlib").join(GUEST_TARGET).exists());
+/// Host toolchain facts that decide whether `GuestBinary::cargo_build` can produce a guest binary.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Prerequisites {
+    rustc: Option<String>,
+    has_guest_target: bool,
+    has_explicit_linker: bool,
+    has_zigbuild: bool,
+    has_musl_gcc: bool,
+    has_rust_lld: bool,
+}
+
+impl Prerequisites {
+    fn detect() -> Self {
+        let rustc_vv = Command::new("rustc")
+            .arg("-vV")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+        let rustc = rustc_vv
+            .as_deref()
+            .and_then(|s| s.lines().next())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let host_triple = rustc_vv.as_deref().and_then(parse_rustc_host_triple);
+        let sysroot = Command::new("rustc")
+            .args(["--print", "sysroot"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()));
+        Self {
+            rustc,
+            has_guest_target: sysroot
+                .as_ref()
+                .is_some_and(|sr| sr.join("lib").join("rustlib").join(GUEST_TARGET).exists()),
+            has_explicit_linker: std::env::var_os(LINKER_ENV).is_some_and(|v| !v.is_empty()),
+            has_zigbuild: command_exists("cargo-zigbuild") && command_exists("zig"),
+            has_musl_gcc: command_exists("aarch64-linux-musl-gcc")
+                || command_exists("aarch64-unknown-linux-musl-gcc"),
+            has_rust_lld: match (sysroot.as_deref(), host_triple) {
+                (Some(sr), Some(host)) => {
+                    rust_lld_path(sr, host).is_file() || command_exists("rust-lld")
+                }
+                _ => command_exists("rust-lld"),
+            },
+        }
+    }
+
+    /// Required prerequisites that are absent, each with its remedy. Empty means guest binaries
+    /// can be built: `rustc`, the guest target, and at least one of the cross-linkers that
+    /// `GuestBinary::cargo_build` selects from.
+    fn missing(&self) -> Vec<String> {
+        let mut missing = Vec::new();
+        if self.rustc.is_none() {
+            missing.push("rustc is not on PATH (install Rust with rustup)".to_string());
+        }
+        if !self.has_guest_target {
+            missing.push(format!(
+                "Rust target {GUEST_TARGET} is not installed (run: rustup target add {GUEST_TARGET})"
+            ));
+        }
+        if !(self.has_explicit_linker
+            || self.has_zigbuild
+            || self.has_musl_gcc
+            || self.has_rust_lld)
+        {
+            missing.push(format!(
+                "no cross-linker for {GUEST_TARGET} (install cargo-zigbuild with zig, an aarch64 musl GCC, or a toolchain that ships rust-lld, or set {LINKER_ENV})"
+            ));
+        }
+        missing
+    }
+}
+
+fn cmd_doctor() -> Result<()> {
+    let found = Prerequisites::detect();
+    let yes_no = |present: bool| if present { "yes" } else { "no" };
+    println!("=== cargo-wirebench doctor ===");
+    println!(
+        "rustc:            {}",
+        found.rustc.as_deref().unwrap_or("NOT FOUND")
+    );
     println!(
         "target {GUEST_TARGET}: {}",
-        if has_musl_target {
+        if found.has_guest_target {
             "OK"
         } else {
             "MISSING (run: rustup target add aarch64-unknown-linux-musl)"
         }
     );
-
-    let has_zigbuild = command_exists("cargo-zigbuild") && command_exists("zig");
-    let has_musl_gcc = command_exists("aarch64-linux-musl-gcc")
-        || command_exists("aarch64-unknown-linux-musl-gcc");
-    let has_rust_lld = match (sysroot.as_deref(), host_triple) {
-        (Some(sr), Some(host)) => rust_lld_path(sr, host).is_file() || command_exists("rust-lld"),
-        _ => command_exists("rust-lld"),
-    };
     println!(
-        "cross-linkers:    cargo-zigbuild={} musl-gcc={} rust-lld={}",
-        if has_zigbuild { "yes" } else { "no" },
-        if has_musl_gcc { "yes" } else { "no" },
-        if has_rust_lld { "yes" } else { "no" },
+        "cross-linkers:    {LINKER_ENV}={} cargo-zigbuild={} musl-gcc={} rust-lld={}",
+        if found.has_explicit_linker {
+            "set"
+        } else {
+            "unset"
+        },
+        yes_no(found.has_zigbuild),
+        yes_no(found.has_musl_gcc),
+        yes_no(found.has_rust_lld),
     );
 
     let cache_dir = unkernel_rs::default_cache_dir();
@@ -184,7 +241,17 @@ fn cmd_doctor() -> Result<()> {
     } else {
         println!("wirebench snapshots: none yet (will auto-build on first lab boot)");
     }
-    Ok(())
+
+    let missing = found.missing();
+    if missing.is_empty() {
+        println!("result:           OK");
+        return Ok(());
+    }
+    println!("result:           {} problem(s)", missing.len());
+    bail!(
+        "missing required prerequisites:\n  - {}",
+        missing.join("\n  - ")
+    );
 }
 
 fn parse_rustc_host_triple(rustc_vv: &str) -> Option<&str> {
@@ -225,9 +292,10 @@ fn cmd_cache(
     if memory_mib == 0 || cpus == 0 {
         bail!("--memory-mib and --cpus must be nonzero");
     }
-    let (_, info) = wirebench::snapshot::acquire_base_snapshot(
-        distro, memory_mib, cpus, cache_dir, offline, rebuild,
-    )?;
+    let info = warm_snapshot_cache(distro, memory_mib, cpus, cache_dir, offline, rebuild)?;
+    if let Some(reason) = &info.discarded_cache {
+        println!("Discarded unreadable cached snapshot: {reason}");
+    }
     println!(
         "Base snapshot ready: origin={:?} elapsed={}ms path={} size={:?}",
         info.origin,
@@ -235,6 +303,12 @@ fn cmd_cache(
         info.path.display(),
         info.compressed_bytes
     );
+    if let Some(reason) = &info.save_error {
+        bail!(
+            "base snapshot was built but not saved to {}: {reason}",
+            info.path.display()
+        );
+    }
     Ok(())
 }
 
@@ -329,6 +403,48 @@ mod tests {
                 .contains("--guest-bin")
         );
         assert_eq!(cargo_args, vec!["--nocapture"]);
+    }
+
+    #[test]
+    fn doctor_requires_rustc_guest_target_and_one_cross_linker() {
+        let ready = Prerequisites {
+            rustc: Some("rustc 1.100.1".to_string()),
+            has_guest_target: true,
+            has_rust_lld: true,
+            ..Prerequisites::default()
+        };
+        assert!(ready.missing().is_empty());
+
+        for linker_only in [
+            Prerequisites {
+                has_explicit_linker: true,
+                ..Prerequisites::default()
+            },
+            Prerequisites {
+                has_zigbuild: true,
+                ..Prerequisites::default()
+            },
+            Prerequisites {
+                has_musl_gcc: true,
+                ..Prerequisites::default()
+            },
+        ] {
+            let missing = linker_only.missing();
+            assert_eq!(missing.len(), 2, "{missing:?}");
+            assert!(missing[0].contains("rustc is not on PATH"));
+            assert!(missing[1].contains("rustup target add aarch64-unknown-linux-musl"));
+        }
+
+        let no_linker = Prerequisites {
+            has_rust_lld: false,
+            ..ready.clone()
+        };
+        let missing = no_linker.missing();
+        assert_eq!(missing.len(), 1, "{missing:?}");
+        assert!(missing[0].contains("no cross-linker"));
+        assert!(missing[0].contains(LINKER_ENV));
+
+        assert_eq!(Prerequisites::default().missing().len(), 3);
     }
 
     #[test]

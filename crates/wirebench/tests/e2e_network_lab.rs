@@ -3,7 +3,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use wirebench::{CableStats, Direction, GuestBinary, Lab, PacketAction, SnapshotOrigin};
+use wirebench::{
+    CableStats, Direction, GuestBinary, Lab, PacketAction, SnapshotOrigin, SpawnOptions,
+};
 
 fn example_manifest_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -199,7 +201,7 @@ fn e2e_normal_cut_reconnect_delay_drop_and_pcap() {
     // Shut down processes & verify PCAPng captured real TCP frames
     drop(client);
     drop(server);
-    lab.flush_pcap();
+    lab.flush_pcap().expect("flush pcapng capture");
     lab.shutdown();
 
     let pcap_bytes = std::fs::read(&pcap_path).expect("read pcapng");
@@ -590,13 +592,16 @@ fn e2e_virtual_switch_per_leg_fault_isolation() {
 
 #[test]
 fn e2e_invalid_interface_configuration_fails_the_build() {
-    let err = Lab::builder()
-        .node("invalid", |n| n.ip("192.0.2.1/24").mtu(1))
+    // An off-link default gateway is well-formed input, so only the guest kernel can reject it.
+    let builder = Lab::builder()
+        .node("invalid", |n| n.ip("192.0.2.1/24").gateway("198.51.100.1"))
         .node("peer", |n| n.ip("192.0.2.2/24"))
-        .cable("link", "invalid", "peer")
+        .cable("link", "invalid", "peer");
+    builder.validate().expect("the topology itself is valid");
+    let err = builder
         .build()
         .err()
-        .expect("the guest kernel should reject this MTU");
+        .expect("the guest kernel should reject an unreachable gateway");
     assert!(
         err.to_string()
             .contains("[invalid] guest network setup exited"),
@@ -635,4 +640,20 @@ fn e2e_guest_process_streams_keep_stdout_stderr_and_status_separate() {
         .exec(r#"cat "/tmp/wirebench space/quote's file.txt""#)
         .expect("read uploaded file");
     assert_eq!(check.stdout_lossy(), "payload-ok\n");
+
+    // An open stdin feeds the process, and the capture keeps only the newest bytes.
+    let echo = guest
+        .spawn_options(
+            &SpawnOptions::new("cat", [] as [&str; 0])
+                .close_stdin(false)
+                .max_capture_bytes(8),
+        )
+        .expect("spawn cat with open stdin");
+    echo.write_stdin(b"0123456789abcdef\n")
+        .expect("write stdin");
+    echo.wait_for_stdout("abcdef\n", timeout)
+        .expect("stdin echoed back");
+    echo.close_stdin().expect("close stdin");
+    assert!(echo.wait(timeout).unwrap().success());
+    assert_eq!(echo.stdout(), "9abcdef\n");
 }
