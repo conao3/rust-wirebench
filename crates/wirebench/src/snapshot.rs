@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -356,6 +357,9 @@ pub(crate) fn is_snapshot_cache_artifact(file_name: &str) -> bool {
 
 /// Remove all cached `wirebench` `.ukram` snapshots (and any stale `.ukram.tmp.*` files)
 /// from disk and memory.
+///
+/// Every file is tried before the first deletion failure is returned. A file that another
+/// process removed in the meantime is not a failure.
 pub fn clear_snapshot_cache(cache_dir: Option<&Path>) -> Result<usize> {
     {
         let mut cache = mem_cache().lock().unwrap_or_else(|e| e.into_inner());
@@ -370,6 +374,7 @@ pub fn clear_snapshot_cache(cache_dir: Option<&Path>) -> Result<usize> {
         return Ok(0);
     }
     let mut removed = 0usize;
+    let mut first_error = None;
     for entry in fs::read_dir(&dir).with_context(|| format!("read {}", dir.display()))? {
         let entry = entry?;
         let path = entry.path();
@@ -377,11 +382,23 @@ pub fn clear_snapshot_cache(cache_dir: Option<&Path>) -> Result<usize> {
             .file_name()
             .and_then(|s| s.to_str())
             .is_some_and(is_snapshot_cache_artifact);
-        if is_artifact && fs::remove_file(&path).is_ok() {
-            removed += 1;
+        if !is_artifact {
+            continue;
+        }
+        match fs::remove_file(&path) {
+            Ok(()) => removed += 1,
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => {
+                first_error.get_or_insert_with(|| {
+                    anyhow!(e).context(format!("remove {}", path.display()))
+                });
+            }
         }
     }
-    Ok(removed)
+    match first_error {
+        Some(error) => Err(error),
+        None => Ok(removed),
+    }
 }
 
 pub(crate) fn make_base_vm_config(key: &SnapshotKey, offline: bool) -> VmConfig {
@@ -478,6 +495,15 @@ mod tests {
         assert!(!snap_tmp.exists());
         assert!(keep_txt.exists());
         assert_eq!(clear_snapshot_cache(Some(tmp.path())).unwrap(), 0);
+
+        // A directory cannot be removed as a file: the failure is reported, the rest still goes.
+        let stuck = dir.join("stuck.ukram");
+        fs::create_dir(&stuck).unwrap();
+        fs::write(&snap_a, b"snap").unwrap();
+        let err = clear_snapshot_cache(Some(tmp.path())).unwrap_err();
+        assert!(err.to_string().contains("stuck.ukram"), "{err:#}");
+        assert!(!snap_a.exists());
+        fs::remove_dir(&stuck).unwrap();
 
         // TempFileGuard removes armed files on drop and preserves disarmed ones
         let armed_path = dir.join("armed.ukram.tmp.1.1.1");

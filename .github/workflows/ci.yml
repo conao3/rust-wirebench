@@ -62,6 +62,13 @@ jobs:
         run: rustup toolchain install
       - name: Add the Rust target
         run: rustup target add aarch64-unknown-linux-musl
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2.9.3
+        with:
+          workspaces: |
+            .
+            examples/reconnecting-app
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Check formatting
         if: matrix.os == 'ubuntu-latest'
         run: |
@@ -86,7 +93,7 @@ jobs:
       - name: E2E Linux 7.x network lab tests
         run: cargo test --locked --release -p wirebench --test e2e_network_lab -- --test-threads=1
       - name: CLI doctor check
-        run: cargo run --locked --release --bin cargo-wirebench -- doctor
+        run: cargo run --locked --bin cargo-wirebench -- doctor
 
   check-windows:
     name: Check (windows-latest)
@@ -100,8 +107,12 @@ jobs:
         run: rustup toolchain install
       - name: Add the Rust target
         run: rustup target add aarch64-unknown-linux-musl
-      - name: Check workspace
-        run: cargo check --locked --workspace --all-targets
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build every test target
+        run: cargo test --locked --workspace --tests --no-run
       - name: Unit tests
         run: cargo test --locked --workspace --lib --bins
       - name: CLI doctor check
@@ -117,6 +128,10 @@ jobs:
           persist-credentials: false
       - name: Install the Rust toolchain
         run: rustup toolchain install
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Check workspace with the declared rust-version
         run: |
           msrv=$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "wirebench") | .rust_version')

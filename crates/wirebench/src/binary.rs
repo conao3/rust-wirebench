@@ -13,6 +13,8 @@ use anyhow::{Context, Result, bail};
 
 pub const GUEST_TARGET: &str = "aarch64-unknown-linux-musl";
 
+const LINKER_ENV: &str = "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER";
+
 const RUST_LLD_SELF_CONTAINED_FLAGS: &str =
     "-C target-feature=+crt-static -C link-self-contained=yes";
 
@@ -60,7 +62,7 @@ impl GuestBinary {
     /// Build a Rust binary crate for `aarch64-unknown-linux-musl` and return its [`GuestBinary`].
     ///
     /// Selects a cross-linker in priority order:
-    /// 1. `CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER` when explicitly set in the environment
+    /// 1. `CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER` when set to a non-empty value
     /// 2. `cargo-zigbuild` (when both `cargo-zigbuild` and `zig` are available on `PATH`)
     /// 3. `aarch64-linux-musl-gcc` or `aarch64-unknown-linux-musl-gcc` on `PATH`
     /// 4. Built-in `rust-lld` with `-C target-feature=+crt-static -C link-self-contained=yes`
@@ -120,7 +122,13 @@ impl GuestBinary {
             bail!("Cargo.toml not found in {}", manifest_dir.display());
         }
 
-        let mut cmd = build_cargo_command(&manifest_path, bin_name, release);
+        let explicit_linker = std::env::var_os(LINKER_ENV);
+        let mut cmd = build_cargo_command(
+            &manifest_path,
+            bin_name,
+            release,
+            explicit_linker.as_deref(),
+        );
         let out = cmd
             .output()
             .with_context(|| format!("failed to execute cargo build for {bin_name}"))?;
@@ -180,22 +188,30 @@ fn cargo_program() -> OsString {
     std::env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo"))
 }
 
-fn build_cargo_command(manifest_path: &Path, bin_name: &str, release: bool) -> Command {
+fn build_cargo_command(
+    manifest_path: &Path,
+    bin_name: &str,
+    release: bool,
+    explicit_linker: Option<&OsStr>,
+) -> Command {
     // 1. Honor explicit CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER when set by the caller.
-    if std::env::var_os("CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER").is_some() {
+    //    An empty value counts as unset, as in `cargo wirebench doctor`.
+    if explicit_linker.is_some_and(|v| !v.is_empty()) {
         return base_build_command(cargo_program(), manifest_path, bin_name, release);
     }
 
     // 2. Use cargo-zigbuild when both cargo-zigbuild and zig are available on PATH.
     if command_exists("cargo-zigbuild") && command_exists("zig") {
-        return base_build_command("cargo-zigbuild", manifest_path, bin_name, release);
+        let mut cmd = base_build_command("cargo-zigbuild", manifest_path, bin_name, release);
+        cmd.env_remove(LINKER_ENV);
+        return cmd;
     }
 
     // 3. Fall back to an external aarch64 musl GCC cross-compiler if present on PATH.
     for cc in ["aarch64-linux-musl-gcc", "aarch64-unknown-linux-musl-gcc"] {
         if command_exists(cc) {
             let mut cmd = base_build_command(cargo_program(), manifest_path, bin_name, release);
-            cmd.env("CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER", cc);
+            cmd.env(LINKER_ENV, cc);
             return cmd;
         }
     }
@@ -209,11 +225,10 @@ fn build_cargo_command(manifest_path: &Path, bin_name: &str, release: bool) -> C
             }
             _ => RUST_LLD_SELF_CONTAINED_FLAGS.to_string(),
         };
-    cmd.env("CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER", "rust-lld")
-        .env(
-            "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS",
-            target_rustflags,
-        );
+    cmd.env(LINKER_ENV, "rust-lld").env(
+        "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS",
+        target_rustflags,
+    );
     cmd
 }
 
@@ -697,6 +712,27 @@ mod tests {
             PathBuf::from("/tmp/ws with \"quote\"/target/aarch64-unknown-linux-musl/debug/my-app")
         );
         assert!(parse_built_executable(stream, "helper").is_none());
+    }
+
+    #[test]
+    fn empty_linker_variable_counts_as_unset() {
+        let linker_override = |explicit: Option<&str>| {
+            let cmd = build_cargo_command(
+                Path::new("Cargo.toml"),
+                "app",
+                false,
+                explicit.map(OsStr::new),
+            );
+            cmd.get_envs()
+                .find(|(key, _)| *key == LINKER_ENV)
+                .map(|(_, value)| value.map(OsStr::to_os_string))
+        };
+        // An explicit linker is inherited untouched. Otherwise the selected cross-linker must
+        // replace or remove the variable, so an empty value never reaches cargo.
+        assert_eq!(linker_override(Some("my-ld")), None);
+        let unset = linker_override(None).expect("linker variable overridden");
+        assert!(unset.as_ref().is_none_or(|v| !v.is_empty()));
+        assert_eq!(linker_override(Some("")), Some(unset));
     }
 
     #[test]

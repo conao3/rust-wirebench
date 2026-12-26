@@ -22,6 +22,13 @@ use crate::snapshot::{
     make_base_vm_config,
 };
 
+/// Hard lifetime of a lab VM, counted from its boot or restore.
+///
+/// `unkernel-rs` kills a VM at this age, so it must outlast any realistic test. It has to be set
+/// explicitly: a restored VM otherwise inherits the short limit of the VM that built the base
+/// snapshot. The same value bounds the wait for guest readiness during boot.
+const LAB_VM_LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
+
 /// Detailed startup timing breakdown for benchmarking and diagnostics.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
@@ -519,7 +526,8 @@ impl LabBuilder {
                     snap.restore_with_options(
                         RestoreOptions::new()
                             .net(NetConfig::default())
-                            .net_device(factory),
+                            .net_device(factory)
+                            .vm_timeout(LAB_VM_LIFETIME),
                     )
                     .map_err(|e| anyhow!("[{}] restore RAM snapshot failed: {e}", spec.name))?
                 } else {
@@ -530,7 +538,7 @@ impl LabBuilder {
                         cache_dir,
                         offline: true,
                         net_device: Some(factory),
-                        vm_timeout: Some(Duration::from_secs(120)),
+                        vm_timeout: Some(LAB_VM_LIFETIME),
                         ..VmConfig::default()
                     };
                     cfg.net.enabled = false;

@@ -299,6 +299,18 @@ impl CableState {
         }
     }
 
+    /// Replace one direction's faults. A changed bandwidth cap forgets the pacing backlog built
+    /// up under the old one.
+    fn set_faults(&mut self, dir: Direction, faults: LinkFaults) {
+        if self.faults(dir).bandwidth_bytes_per_sec != faults.bandwidth_bytes_per_sec {
+            *self.next_free_mut(dir) = Instant::now();
+        }
+        match dir {
+            Direction::AtoB => self.faults_a_to_b = faults,
+            Direction::BtoA => self.faults_b_to_a = faults,
+        }
+    }
+
     fn next_free_mut(&mut self, dir: Direction) -> &mut Instant {
         match dir {
             Direction::AtoB => &mut self.next_free_a_to_b,
@@ -760,16 +772,21 @@ impl Fabric {
         // inbound (`dir != nat_outbound`): user filters see the WAN frame first, then NAT
         // translates WAN -> LAN. User filters always run in registration order.
         let mut hooks: Vec<PacketFilterFn> = user_filters;
-        if let Some((nat_out_dir, nat_cb)) = nat_filter {
-            if dir == nat_out_dir {
-                hooks.insert(0, nat_cb);
+        let nat_outbound = nat_filter.as_ref().map(|(out_dir, _)| dir == *out_dir);
+        if let Some((_, nat_cb)) = &nat_filter {
+            if nat_outbound == Some(true) {
+                hooks.insert(0, Arc::clone(nat_cb));
             } else {
-                hooks.push(nat_cb);
+                hooks.push(Arc::clone(nat_cb));
             }
         }
+        // Inbound NAT runs last. Keep the frame it replaced, because an ICMP error must quote
+        // the packet as its WAN sender sent it.
+        let inbound_nat_hook = (nat_outbound == Some(false)).then(|| hooks.len() - 1);
+        let mut pre_nat_frame: Option<Vec<u8>> = None;
 
         let mut extra_delay = Duration::ZERO;
-        for cb in hooks {
+        for (hook_idx, cb) in hooks.into_iter().enumerate() {
             let ipv4 = parse_ipv4(&frame);
             let ctx = PacketContext {
                 cable: &cable_name,
@@ -802,7 +819,10 @@ impl Fabric {
                         return;
                     };
                     ethertype = new_ethertype;
-                    frame = new_frame;
+                    let replaced = std::mem::replace(&mut frame, new_frame);
+                    if inbound_nat_hook == Some(hook_idx) {
+                        pre_nat_frame = Some(replaced);
+                    }
                 }
             }
         }
@@ -810,6 +830,8 @@ impl Fabric {
         let mut icmp_reply: Option<(usize, Vec<u8>)> = None;
         let mut copies: usize = 1;
         let mut copy_delays = [Duration::ZERO; 2];
+        // Link time charged to each copy by bandwidth pacing.
+        let mut serial = Duration::ZERO;
 
         {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -868,7 +890,7 @@ impl Fabric {
                                 }
                             });
                         if let Some(icmp) = build_icmp_frag_needed(
-                            &frame,
+                            pre_nat_frame.as_deref().unwrap_or(&frame),
                             responder_mac,
                             responder_ip,
                             mtu.min(u16::MAX as usize) as u16,
@@ -884,7 +906,28 @@ impl Fabric {
                         }
                     }
                     drop(inner);
-                    if let Some((target_id, reply)) = icmp_reply {
+                    if let Some((target_id, mut reply)) = icmp_reply {
+                        // The reply to an outbound frame quotes its translated form and is
+                        // addressed to the WAN IP: send it back in through the NAT.
+                        if nat_outbound == Some(true)
+                            && let Some((_, nat_cb)) = &nat_filter
+                        {
+                            let ctx = PacketContext {
+                                cable: &cable_name,
+                                direction: match dir {
+                                    Direction::AtoB => Direction::BtoA,
+                                    Direction::BtoA => Direction::AtoB,
+                                },
+                                src_node: &dst_name,
+                                dst_node: &src_name,
+                                ethertype: ETH_IP,
+                                frame: &reply,
+                                ipv4: parse_ipv4(&reply),
+                            };
+                            if let PacketAction::Modify(translated) = nat_cb(&ctx) {
+                                reply = translated;
+                            }
+                        }
                         self.deliver_to_endpoint(cable_id, target_id, reply, hop_depth);
                     }
                     return;
@@ -924,7 +967,7 @@ impl Fabric {
                     && bps > 0
                 {
                     let serial_ns = ((frame.len() as u128) * 1_000_000_000u128) / (bps as u128);
-                    let serial = Duration::from_nanos(serial_ns.min(u64::MAX as u128) as u64);
+                    serial = Duration::from_nanos(serial_ns.min(u64::MAX as u128) as u64);
                     let now = Instant::now();
                     let next_free = cable.next_free_mut(dir);
                     let start = (*next_free).max(now);
@@ -960,12 +1003,21 @@ impl Fabric {
             let f = frame.clone();
             if copy_delay.is_zero() {
                 self.deliver_to_endpoint(cable_id, dst_id, f, hop_depth);
-            } else {
-                self.schedule_delayed(cable_id, dst_id, copy_delay, hop_depth, f);
+            } else if !self.schedule_delayed(cable_id, dst_id, copy_delay, hop_depth, f)
+                && !serial.is_zero()
+            {
+                // A tail-dropped frame never occupied the link: give its time back.
+                let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                let next_free = inner.cables[cable_id].next_free_mut(dir);
+                if let Some(refunded) = next_free.checked_sub(serial) {
+                    *next_free = refunded;
+                }
             }
         }
     }
 
+    /// Queue `frame` for delivery after `delay`. Returns `false` when the full delayed-delivery
+    /// queue dropped it.
     fn schedule_delayed(
         self: &Arc<Self>,
         cable_id: usize,
@@ -973,13 +1025,13 @@ impl Fabric {
         delay: Duration,
         hop_depth: u8,
         frame: Vec<u8>,
-    ) {
+    ) -> bool {
         let Some(due) = Instant::now().checked_add(delay) else {
-            return;
+            return true;
         };
         let mut st = self.delayed.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.stopped {
-            return;
+            return true;
         }
         if st.heap.len() >= MAX_DELAYED_FRAMES
             || frame.len() > MAX_DELAYED_BYTES.saturating_sub(st.bytes)
@@ -987,7 +1039,7 @@ impl Fabric {
             drop(st);
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner.cables[cable_id].stats.dropped_queue_full += 1;
-            return;
+            return false;
         }
         if !st.started {
             let weak: Weak<Fabric> = Arc::downgrade(self);
@@ -1003,7 +1055,7 @@ impl Fabric {
                     }
                 })
             else {
-                return;
+                return true;
             };
             *self
                 .delayed
@@ -1018,6 +1070,7 @@ impl Fabric {
         st.heap
             .push(Reverse((due, seq, cable_id, dst_id, hop_depth, frame)));
         self.delayed.wake.notify_one();
+        true
     }
 
     fn deliver_delayed(
@@ -1290,8 +1343,10 @@ impl Cable {
     pub fn set_bandwidth_bytes_per_sec(&self, bytes_per_sec: Option<u64>) {
         let mut inner = self.fabric.inner.lock().unwrap_or_else(|e| e.into_inner());
         let c = &mut inner.cables[self.cable_id];
-        c.faults_a_to_b.bandwidth_bytes_per_sec = bytes_per_sec;
-        c.faults_b_to_a.bandwidth_bytes_per_sec = bytes_per_sec;
+        for dir in [Direction::AtoB, Direction::BtoA] {
+            let faults = c.faults(dir).clone().bandwidth_bytes_per_sec(bytes_per_sec);
+            c.set_faults(dir, faults);
+        }
     }
 
     /// Cap symmetric link bandwidth. Despite the `bps` suffix the argument is **bytes** per
@@ -1310,11 +1365,7 @@ impl Cable {
     pub fn set_direction_faults(&self, dir: Direction, faults: LinkFaults) {
         let faults = sanitize_link_faults(faults);
         let mut inner = self.fabric.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let c = &mut inner.cables[self.cable_id];
-        match dir {
-            Direction::AtoB => c.faults_a_to_b = faults,
-            Direction::BtoA => c.faults_b_to_a = faults,
-        }
+        inner.cables[self.cable_id].set_faults(dir, faults);
     }
 
     /// Reset all link faults (reconnect, zero delay/jitter/loss/MTU/bandwidth, remove every user
@@ -1322,8 +1373,8 @@ impl Cable {
     pub fn clear_faults(&self) {
         let mut inner = self.fabric.inner.lock().unwrap_or_else(|e| e.into_inner());
         let c = &mut inner.cables[self.cable_id];
-        c.faults_a_to_b = LinkFaults::default();
-        c.faults_b_to_a = LinkFaults::default();
+        c.set_faults(Direction::AtoB, LinkFaults::default());
+        c.set_faults(Direction::BtoA, LinkFaults::default());
         c.filters.clear();
     }
 
@@ -1658,6 +1709,196 @@ mod tests {
         assert!(reverse.cut && reverse.icmp_frag_needed);
         assert_eq!(reverse.mtu, Some(1400));
         assert_eq!(reverse.delay, Duration::from_millis(5));
+    }
+
+    /// Two VM ports joined by one cable named "link", for tests that inspect the delay queue.
+    fn two_node_link(seed: u64) -> (Arc<Fabric>, Cable, Arc<FabricPort>, Arc<FabricPort>) {
+        let fabric = Fabric::new(seed);
+        let a = fabric.add_endpoint("a".into(), EndpointKind::Vm, MAC_A, vec![]);
+        let b = fabric.add_endpoint("b".into(), EndpointKind::Vm, MAC_B, vec![]);
+        let port_a = fabric.attach_vm_port(a, MAC_A, Arc::new(|| {}));
+        let port_b = fabric.attach_vm_port(b, MAC_B, Arc::new(|| {}));
+        let link = fabric.add_cable("link".into(), a, b);
+        (fabric, link, port_a, port_b)
+    }
+
+    const MAC_A: [u8; 6] = [0x02, 0, 0, 0, 0, 1];
+    const MAC_B: [u8; 6] = [0x02, 0, 0, 0, 0, 2];
+
+    /// Seconds from `start` until each queued frame is due, earliest first. The tests below use
+    /// delays of many minutes, so host scheduling noise never matters and nothing is waited for.
+    fn queued_due_secs(fabric: &Fabric, start: Instant) -> Vec<f64> {
+        let st = fabric.delayed.state.lock().unwrap();
+        let mut due: Vec<f64> = st
+            .heap
+            .iter()
+            .map(|Reverse((due, ..))| due.saturating_duration_since(start).as_secs_f64())
+            .collect();
+        due.sort_by(f64::total_cmp);
+        due
+    }
+
+    fn backlog(fabric: &Fabric, link: &Cable, dir: Direction) -> Duration {
+        let mut inner = fabric.inner.lock().unwrap();
+        inner.cables[link.cable_id]
+            .next_free_mut(dir)
+            .saturating_duration_since(Instant::now())
+    }
+
+    #[test]
+    fn bandwidth_pacing_serializes_frames_at_the_configured_byte_rate() {
+        let (fabric, link, port_a, _port_b) = two_node_link(1);
+        link.set_bandwidth_bytes_per_sec(Some(1));
+        let start = Instant::now();
+        for _ in 0..3 {
+            port_a.send_frame(&raw_frame(MAC_A, MAC_B, 1000));
+        }
+        // 1000 bytes at 1 byte/s occupy the link for 1000 s each.
+        let due = queued_due_secs(&fabric, start);
+        assert_eq!(due.len(), 3);
+        for (due, expected) in due.iter().zip([1000.0, 2000.0, 3000.0]) {
+            assert!((due - expected).abs() < 60.0, "{due} vs {expected}");
+        }
+        fabric.shutdown();
+    }
+
+    #[test]
+    fn tail_dropped_frames_use_no_bandwidth_and_cap_changes_forget_the_backlog() {
+        let (fabric, link, port_a, _port_b) = two_node_link(2);
+        let frame = raw_frame(MAC_A, MAC_B, 1000);
+        link.set_bandwidth_bytes_per_sec(Some(1));
+        for _ in 0..MAX_DELAYED_FRAMES + 500 {
+            port_a.send_frame(&frame);
+        }
+        assert_eq!(link.stats().dropped_queue_full, 500);
+        let queued = Duration::from_secs(1000 * MAX_DELAYED_FRAMES as u64);
+        let left = backlog(&fabric, &link, Direction::AtoB);
+        assert!(left <= queued && left + Duration::from_secs(600) > queued);
+
+        // Setting the same cap again keeps the backlog, every real change drops it.
+        link.set_bandwidth_bytes_per_sec(Some(1));
+        assert!(!backlog(&fabric, &link, Direction::AtoB).is_zero());
+        link.clear_faults();
+        assert!(backlog(&fabric, &link, Direction::AtoB).is_zero());
+
+        let charge = |bytes_per_sec| {
+            link.set_bandwidth_bytes_per_sec(Some(bytes_per_sec));
+            fabric.delayed.state.lock().unwrap().heap.clear();
+            port_a.send_frame(&frame);
+            assert!(!backlog(&fabric, &link, Direction::AtoB).is_zero());
+        };
+        charge(1);
+        link.set_bandwidth_bytes_per_sec(Some(1_000_000));
+        assert!(backlog(&fabric, &link, Direction::AtoB).is_zero());
+        charge(1);
+        link.set_direction_faults(Direction::AtoB, LinkFaults::new());
+        assert!(backlog(&fabric, &link, Direction::AtoB).is_zero());
+        fabric.shutdown();
+    }
+
+    #[test]
+    fn jitter_spreads_each_duplicate_copy_around_the_delay() {
+        let (fabric, link, port_a, _port_b) = two_node_link(3);
+        link.set_delay(Duration::from_secs(10_000));
+        link.set_jitter(Duration::from_secs(5_000));
+        link.set_duplicate_rate(1.0);
+        let start = Instant::now();
+        port_a.send_frame(&raw_frame(MAC_A, MAC_B, 60));
+        let copies = queued_due_secs(&fabric, start);
+        assert_eq!(copies.len(), 2);
+        assert!(copies[1] - copies[0] > 1.0, "{copies:?}");
+
+        for _ in 0..31 {
+            port_a.send_frame(&raw_frame(MAC_A, MAC_B, 60));
+        }
+        let due = queued_due_secs(&fabric, start);
+        assert_eq!(due.len(), 64);
+        assert_eq!(link.stats().duplicated_frames, 32);
+        assert!(due[0] >= 5_000.0 && due[63] < 15_060.0, "{due:?}");
+        assert!(due[0] < 8_000.0 && due[63] > 12_000.0, "{due:?}");
+        fabric.shutdown();
+    }
+
+    #[test]
+    fn duplicated_frame_arrives_twice() {
+        let (_fabric, link, port_a, port_b) = two_node_link(4);
+        link.set_duplicate_rate(1.0);
+        let frame = raw_frame(MAC_A, MAC_B, 60);
+        port_a.send_frame(&frame);
+        assert_eq!(port_b.recv_frame().as_ref(), Some(&frame));
+        assert_eq!(port_b.recv_frame().as_ref(), Some(&frame));
+        assert!(port_b.recv_frame().is_none());
+    }
+
+    #[test]
+    fn frame_in_flight_is_lost_when_its_direction_is_cut() {
+        let (fabric, link, _port_a, port_b) = two_node_link(5);
+        let frame = raw_frame(MAC_A, MAC_B, 60);
+        link.set_direction_faults(Direction::AtoB, LinkFaults::new().cut(true));
+        fabric.deliver_delayed(link.cable_id, port_b.endpoint_id, 0, frame.clone());
+        assert!(port_b.recv_frame().is_none());
+        assert_eq!(link.stats().dropped_cut, 1);
+
+        // A cut in the other direction does not affect it.
+        link.set_direction_faults(Direction::AtoB, LinkFaults::new());
+        link.set_direction_faults(Direction::BtoA, LinkFaults::new().cut(true));
+        fabric.deliver_delayed(link.cable_id, port_b.endpoint_id, 0, frame);
+        assert!(port_b.recv_frame().is_some());
+        assert_eq!(link.stats().dropped_cut, 1);
+    }
+
+    #[test]
+    fn received_frames_are_readdressed_to_the_guest_wire_mac() {
+        let (fabric, _link, port_a, port_b) = two_node_link(6);
+        let wire_mac = [0x52, 0x54, 0, 0, 0, 1];
+        fabric.set_endpoint_wire_mac(port_b.endpoint_id, wire_mac);
+        port_a.send_frame(&raw_frame(MAC_A, MAC_B, 60));
+        assert_eq!(port_b.recv_frame().unwrap(), raw_frame(MAC_A, wire_mac, 60));
+    }
+
+    #[test]
+    fn pmtud_errors_on_a_natted_cable_quote_the_packet_each_sender_sent() {
+        let (_fabric, wan, router, server) = two_node_link(7);
+        let wan_ip = Ipv4Addr::new(198, 51, 100, 1);
+        let srv_ip = Ipv4Addr::new(198, 51, 100, 2);
+        let lan_ip = Ipv4Addr::new(10, 0, 0, 2);
+        let nat = crate::NatTable::attach(&wan, wan_ip, Direction::AtoB);
+        wan.set_mtu_with_pmtud(700);
+        // Checks the outer header and returns the quoted source, destination, and ports.
+        let quoted = |icmp: &[u8], to: Ipv4Addr| {
+            let outer = parse_ipv4(icmp).unwrap();
+            assert_eq!(
+                (outer.protocol, outer.dst_ip),
+                (crate::packet::PROTO_ICMP, to)
+            );
+            let l4 = ETH_HDR_LEN + 20;
+            assert_eq!(&icmp[l4..l4 + 2], &[3, 4]);
+            assert_eq!(crate::packet::internet_checksum(&icmp[l4..]), 0);
+            let ip = &icmp[l4 + 8..];
+            assert_eq!(crate::packet::internet_checksum(&ip[..20]), 0);
+            (
+                Ipv4Addr::new(ip[12], ip[13], ip[14], ip[15]),
+                Ipv4Addr::new(ip[16], ip[17], ip[18], ip[19]),
+                u16::from_be_bytes([ip[20], ip[21]]),
+                u16::from_be_bytes([ip[22], ip[23]]),
+            )
+        };
+
+        // Outbound: the LAN sender sees its own address and port.
+        let out = make_ipv4_udp_frame(MAC_A, MAC_B, lan_ip, srv_ip, 5000, 8080, 1000, true);
+        router.send_frame(&out);
+        assert!(server.recv_frame().is_none());
+        let icmp = router.recv_frame().expect("error for the LAN sender");
+        assert_eq!(quoted(&icmp, lan_ip), (lan_ip, srv_ip, 5000, 8080));
+
+        // Inbound: the server sees the WAN address and port it sent to.
+        let wan_port = nat.entries()[0].wan_port;
+        let back = make_ipv4_udp_frame(MAC_B, MAC_A, srv_ip, wan_ip, 8080, wan_port, 1000, true);
+        server.send_frame(&back);
+        assert!(router.recv_frame().is_none());
+        let icmp = server.recv_frame().expect("error for the server");
+        assert_eq!(quoted(&icmp, srv_ip), (srv_ip, wan_ip, 8080, wan_port));
+        assert_eq!(wan.stats().icmp_frag_needed_sent, 2);
     }
 
     #[test]

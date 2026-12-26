@@ -64,6 +64,9 @@ struct NatInner {
     port_min: u16,
     port_max: u16,
     next_port: u16,
+    /// No mapping expires before this instant, so [`evict_expired`] skips its table scan until
+    /// then. `None` when the timeout reaches past the clock range.
+    evict_after: Option<Instant>,
     forward: HashMap<FlowKey, Mapping>,
     reverse: HashMap<ReverseKey, FlowKey>,
     dropped_unmapped: u64,
@@ -107,6 +110,7 @@ impl NatTable {
                 port_min,
                 port_max,
                 next_port: port_min,
+                evict_after: Some(Instant::now()),
                 forward: HashMap::new(),
                 reverse: HashMap::new(),
                 dropped_unmapped: 0,
@@ -116,10 +120,10 @@ impl NatTable {
 
     /// Configure the conntrack idle timeout (mappings older than this are evicted).
     pub fn set_idle_timeout(&self, timeout: Duration) {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .idle_timeout = timeout;
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.idle_timeout = timeout;
+        // A shorter timeout can expire live mappings earlier: scan again on the next packet.
+        inner.evict_after = Some(Instant::now());
     }
 
     /// Immediately flush all conntrack mappings (simulates a NAT reboot or table expiry).
@@ -175,8 +179,8 @@ impl NatTable {
         let more_fragments = ip.more_fragments;
         let frag_offset = ip.fragment_offset;
 
-        let now = Instant::now();
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
         evict_expired(&mut inner, now);
 
         // Non-initial IPv4 fragments carry no L4 header: never corrupt payload bytes as ports.
@@ -489,6 +493,9 @@ fn translate_inbound_icmp_error(
 }
 
 fn evict_expired(inner: &mut NatInner, now: Instant) {
+    if inner.evict_after.is_none_or(|t| now < t) {
+        return;
+    }
     let timeout = inner.idle_timeout;
     let expired: Vec<FlowKey> = inner
         .forward
@@ -506,6 +513,10 @@ fn evict_expired(inner: &mut NatInner, now: Instant) {
             });
         }
     }
+    // `last_seen` only moves forward and later mappings start at `now` or after, so nothing
+    // expires before the oldest remaining mapping does.
+    let oldest = inner.forward.values().map(|m| m.last_seen).min();
+    inner.evict_after = oldest.unwrap_or(now).checked_add(timeout);
 }
 
 fn allocate_port(
@@ -718,6 +729,52 @@ mod tests {
             ipv4,
         };
         nat.process(&ctx)
+    }
+
+    #[test]
+    fn eviction_follows_the_oldest_mapping_and_a_shortened_timeout() {
+        let nat = NatTable::new_standalone(
+            Ipv4Addr::new(198, 51, 100, 1),
+            Direction::AtoB,
+            50_000,
+            50_010,
+        );
+        let start = Instant::now();
+        let at = |secs| start + Duration::from_secs(secs);
+        let see = |lan_port: u16, now: Instant| {
+            let flow = FlowKey {
+                proto: PROTO_UDP,
+                lan_ip: Ipv4Addr::new(10, 0, 0, 2),
+                lan_port,
+                remote_ip: Ipv4Addr::new(198, 51, 100, 2),
+                remote_port: 53,
+            };
+            let mut inner = nat.inner.lock().unwrap();
+            evict_expired(&mut inner, now);
+            get_or_insert_mapping(&mut inner, flow, now).unwrap();
+            let mut live: Vec<u16> = inner.forward.keys().map(|k| k.lan_port).collect();
+            assert_eq!(inner.reverse.len(), live.len());
+            live.sort_unstable();
+            live
+        };
+
+        // A scan of the empty table must not hide mappings that are inserted after it.
+        assert_eq!(see(1, at(1)), [1]);
+        assert_eq!(see(2, at(31)), [1, 2]);
+        assert_eq!(see(3, at(60)), [1, 2, 3]);
+        assert_eq!(see(3, at(61)), [2, 3], "flow 1 idle for exactly 60 s");
+        // Traffic on flow 2 postpones its expiry past the cached instant.
+        assert_eq!(see(2, at(80)), [2, 3]);
+        assert_eq!(see(4, at(100)), [2, 3, 4]);
+        assert_eq!(see(4, at(121)), [2, 4]);
+
+        // Shortening the timeout with live flows takes effect on the next look.
+        nat.set_idle_timeout(Duration::MAX);
+        assert_eq!(see(4, at(1_000_000)), [2, 4]);
+        nat.set_idle_timeout(Duration::from_secs(10));
+        assert_eq!(see(5, at(1_000_005)), [4, 5]);
+        nat.set_idle_timeout(Duration::ZERO);
+        assert_eq!(see(6, at(1_000_006)), [6]);
     }
 
     #[test]
