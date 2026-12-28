@@ -21,7 +21,7 @@ use unkernel_rs::{
 };
 
 /// Bump whenever the base snapshot image contents or ABI assumptions change.
-const SNAPSHOT_SCHEMA: &str = "wirebench-v2-uk0.13";
+const SNAPSHOT_SCHEMA: &str = "wirebench-v2-uk0.17";
 
 /// Boot-time MAC programmed into `eth0` inside the cached base snapshot.
 pub(crate) const SNAPSHOT_BASE_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x00, 0x00, 0x01];

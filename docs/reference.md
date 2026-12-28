@@ -66,7 +66,7 @@ cargo wirebench test --guest-manifest-dir examples/reconnecting-app \
 
 ## VM runtime
 
-Wirebench uses [`unkernel-rs`](https://github.com/NJannasch/unkernel-rs) 0.13.0 (`wasmtime` + Linux on WebAssembly). Each lab node attaches its own fabric port to `eth0` through `NetDeviceFactory`. With the snapshot cache enabled, Wirebench boots a base Linux VM once, caches its `.ukram` RAM snapshot in memory and on disk, and restores each node in parallel via `RamSnapshot::restore_with_options` (`kw_resume`).
+Wirebench uses [`unkernel-rs`](https://github.com/NJannasch/unkernel-rs) 0.17.1 (`wasmtime` + Linux on WebAssembly). Each lab node attaches its own fabric port to `eth0` through `NetDeviceFactory`. With the snapshot cache enabled, Wirebench boots a base Linux VM once, caches its `.ukram` RAM snapshot in memory and on disk, and restores each node in parallel via `RamSnapshot::restore_with_options` (`kw_resume`).
 
 ## Verification
 
