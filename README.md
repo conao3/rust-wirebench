@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="https://raw.githubusercontent.com/conao3/rust-wirebench/main/docs/assets/banner.png" alt="wirebench: Test unmodified Rust network binaries across real Linux micro-VMs with programmable L2 fault injection" width="880">
+  <img src="docs/assets/banner.png" alt="wirebench: Test unmodified Rust network binaries across real Linux micro-VMs with programmable L2 fault injection" width="880">
 </p>
 
 <p align="center"><strong>Test unmodified Rust network binaries across real Linux micro-VMs with programmable L2 fault injection</strong></p>
